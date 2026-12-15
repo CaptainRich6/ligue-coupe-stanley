@@ -299,69 +299,6 @@ const CORE = (function () {
     picks.graded = N;
     return picks;
   }
-  // ---- hindsight draft: best possible 22 for one team if it alone had known today's VAR ----
-  // Every other team drafts exactly as it did, so a player is available at a slot unless somebody else actually took him earlier.
-  // Constraint: at least 9 F, 5 D and 2 G. Solved exactly as a min-cost assignment of slots to players.
-  const HS_MINS = { F: 9, D: 5, G: 2 }, HS_MAXS = { G: 3 }, HS_LATE = 25;
-  function hindsightTeam(R, D, code, mins, maxs) {
-    mins = mins || HS_MINS; maxs = maxs || HS_MAXS;
-    const picks = D.draft.slice().sort((a, b) => a[0] - b[0]);
-    const taker = {}; picks.forEach(d => { taker[d[2]] = { pick: d[0], team: d[3] }; });
-    const mine = picks.filter(d => d[3] === code), K = mine.length;
-    const cand = R.players.filter(p => p.hasData && (p.pos === 'F' || p.pos === 'D' || p.pos === 'G'));
-    // availability: nobody else took him earlier. A drafted player with positive VAR would not have lasted more than 25 picks past
-    // his real draft spot, so even this team's own real picks must come off the board by then.
-    const dl = n => { const t = taker[n]; if (!t) return Infinity; if (t.team !== code) return t.pick; const pl = R.byName[n]; return pl && pl.hasData && pl.var > 0 ? t.pick + HS_LATE + 1 : Infinity; };
-    const NP = cand.length, S = 0, SL = 1, PL = 1 + K, CL = PL + NP, T = CL + 3, NN = T + 1;
-    const head = new Array(NN).fill(-1), to = [], cap = [], cost = [], nxt = [];
-    const add = (u, v, c, w) => { to.push(v); cap.push(c); cost.push(w); nxt.push(head[u]); head[u] = to.length - 1; to.push(u); cap.push(0); cost.push(-w); nxt.push(head[v]); head[v] = to.length - 1; return to.length - 2; };
-    const BIG = 1e6, cls = { F: 0, D: 1, G: 2 }, pcl = [];
-    for (let i = 0; i < K; i++) add(S, SL + i, 1, 0);
-    for (let j = 0; j < NP; j++) {
-      const d = dl(cand[j].n);
-      for (let i = 0; i < K; i++) if (d > mine[i][0]) add(SL + i, PL + j, 1, -cand[j].var);
-      pcl.push(add(PL + j, CL + cls[cand[j].pos], 1, 0));
-    }
-    for (const pos of ['F', 'D', 'G']) {
-      const lo = mins[pos] || 0, hi = maxs[pos] != null ? Math.max(lo, maxs[pos]) : K;      // lowest and highest number of this position allowed
-      if (lo > 0) add(CL + cls[pos], T, lo, -BIG);
-      if (hi - lo > 0) add(CL + cls[pos], T, hi - lo, 0);
-    }
-    let flow = 0;
-    while (flow < K) {
-      const dist = new Float64Array(NN).fill(Infinity), inq = new Uint8Array(NN), pe = new Int32Array(NN).fill(-1);
-      dist[S] = 0; const q = [S]; inq[S] = 1;
-      for (let qi = 0; qi < q.length; qi++) {
-        const u = q[qi]; inq[u] = 0;
-        for (let e = head[u]; e !== -1; e = nxt[e]) if (cap[e] > 0 && dist[u] + cost[e] < dist[to[e]] - 1e-9) { dist[to[e]] = dist[u] + cost[e]; pe[to[e]] = e; if (!inq[to[e]]) { inq[to[e]] = 1; q.push(to[e]); } }
-      }
-      if (dist[T] === Infinity) break;
-      for (let v = T; v !== S;) { const e = pe[v]; cap[e] -= 1; cap[e ^ 1] += 1; v = to[e ^ 1]; }
-      flow++;
-    }
-    let chosen = cand.map((p, j) => ({ p, d: dl(p.n), on: cap[pcl[j]] === 0 })).filter(x => x.on);
-    // put the best players at the earliest slots where they are still available, keeping the rest schedulable
-    const slots = mine.map(d => d[0]), out = [], left = chosen.slice();
-    const feasible = (rem, sl) => { const ds = rem.map(x => x.d).sort((a, b) => a - b); return ds.every((d, i) => sl.filter(s => s < d).length >= i + 1); };
-    for (let i = 0; i < K; i++) {
-      const rest = slots.slice(i + 1);
-      const options = left.filter(x => x.d > slots[i]).sort((a, b) => b.p.var - a.p.var);
-      const pick = options.find(x => feasible(left.filter(y => y !== x), rest)) || options[0];
-      left.splice(left.indexOf(pick), 1);
-      const act = mine[i], ap = R.byName[act[2]];
-      out.push({ pick: act[0], rd: act[1], actual: { n: act[2], pos: ap ? ap.pos : '?', var: ap && ap.hasData ? ap.var : 0 }, hind: { n: pick.p.n, pos: pick.p.pos, var: pick.p.var } });
-    }
-    const cnt = rows => rows.reduce((o, r) => { o[r] = (o[r] || 0) + 1; return o; }, {});
-    return { code, picks: out, total: out.reduce((s, r) => s + r.hind.var, 0), actualTotal: out.reduce((s, r) => s + r.actual.var, 0),
-             counts: cnt(out.map(r => r.hind.pos)), actualCounts: cnt(out.map(r => r.actual.pos)), mins, maxs };
-  }
-  function hindsightAll(R, D, mins, maxs) {
-    const std = !mins && !maxs; if (std && R._hs) return R._hs;
-    const res = {}; Array.from(new Set(D.draft.map(d => d[3]))).forEach(c => { res[c] = hindsightTeam(R, D, c, mins, maxs); });
-    if (std) R._hs = res;
-    return res;
-  }
-  function hindsight(R, D) { const a = hindsightAll(R, D), o = {}; Object.keys(a).forEach(c => { o[c] = a[c].total; }); return o; }
   // ---- lineup with waiver fill-ins (for trades) ----
   function lineupFill(roster, key, pool) {
     const kv = p => (p[key] == null ? -1e12 : p[key]), tv = p => (p[key] == null ? 0 : p[key]);
@@ -576,7 +513,7 @@ const CORE = (function () {
   }
   const parse = { parseStats, parseRanks, parseTx, parseNhlGames };
 
-  return { HS_MINS, HS_MAXS, HS_LATE, hindsightTeam, hindsightAll, TIER_KEYS, TIER_NAMES, TIER_SHARE, winsor, parse, lineupFill, evalTrade, findDeals, simulate, SCORING, KEEP_DAYS, VAR_MIN, compute, lineup, evalTx, draftAnalysis, hindsight, labelOf, DEF, SLOTS, daysBetween };
+  return { TIER_KEYS, TIER_NAMES, TIER_SHARE, winsor, parse, lineupFill, evalTrade, findDeals, simulate, SCORING, KEEP_DAYS, VAR_MIN, compute, lineup, evalTx, draftAnalysis, labelOf, DEF, SLOTS, daysBetween };
 })();
 
 
@@ -606,7 +543,6 @@ function loadSaved() { try { const raw = localStorage.getItem(LS_KEY); if (!raw)
 function saveData() { try { localStorage.setItem(LS_KEY, JSON.stringify({ stamp: BASE.stamp, data: DATA })); } catch (e) { } }
 let S = JSON.parse(JSON.stringify(CORE.DEF));
 let R, PICKS, PICKBY, TXR, memo = {};
-const hsAll = () => CORE.hindsightAll(R, DATA);
 function recompute() {
   R = CORE.compute(DATA, S);
   PICKS = CORE.draftAnalysis(R, DATA);
@@ -614,7 +550,7 @@ function recompute() {
   TXR = CORE.evalTx(R, DATA);
   memo = {};
 }
-const st = { pSort: { k: 'ros', d: -1 }, rSort: { k: 'tot', d: -1 }, hTeam: 'ASS', tA: 'ASS', tB: 'MTL', selA: new Set(), selB: new Set(), deals: null, pw: { weeks: 10, sd: 26, spots: 8, sims: 2000 }, tab: 'players', q: '', pos: 'ALL', owner: 'ALL', inj: false, sort: 'var', dir: -1, team: 'ASS', tTab: 'lineup', dTab: 'report', dTeam: 'ALL', dLab: 'ALL' };
+const st = { pSort: { k: 'ros', d: -1 }, rSort: { k: 'tot', d: -1 }, tA: 'ASS', tB: 'MTL', selA: new Set(), selB: new Set(), deals: null, pw: { weeks: 10, sd: 26, spots: 8, sims: 2000 }, tab: 'players', q: '', pos: 'ALL', owner: 'ALL', inj: false, sort: 'var', dir: -1, team: 'ASS', tTab: 'lineup', dTab: 'report', dTeam: 'ALL', dLab: 'ALL' };
 
 /* ---------- helpers ---------- */
 const LOGO = c => (typeof LOGOS !== 'undefined' && LOGOS[c]) || '';
@@ -904,7 +840,7 @@ function moveNote(r) {
 
 /* ---------- Draft ---------- */
 function draftView() {
-  const tabs = [['report', 'Report card'], ['log', 'Pick log'], ['curve', 'Benchmark curve'], ['rounds', 'Rounds and strategy'], ['hind', 'Hindsight draft']];
+  const tabs = [['report', 'Report card'], ['log', 'Pick log'], ['curve', 'Benchmark curve'], ['rounds', 'Rounds and strategy']];
   $('#main').innerHTML = '<div class="card"><div class="row">' + tabs.map(t => '<button class="chip' + (st.dTab === t[0] ? ' on' : '') + '" data-act="dtab" data-v="' + t[0] + '">' + t[1] + '</button>').join('') + '</div></div><div id="ddetail"></div>';
   draftDetail();
 }
@@ -919,7 +855,7 @@ function teamDraft(c) {
   const zs = mine.filter(p => p.z != null);
   const retained = mine.filter(p => R.byName[p.n] && R.byName[p.n].own === c).reduce((s, p) => s + p.var, 0);
   const best = zs.slice().sort((a, b) => b.z - a.z)[0], worst = zs.slice().sort((a, b) => a.z - b.z)[0];
-  return { c, tot, cnt, avgz: zs.length ? zs.reduce((s, p) => s + p.z, 0) / zs.length : 0, retained, best, worst, hs: hsAll()[c].total };
+  return { c, tot, cnt, avgz: zs.length ? zs.reduce((s, p) => s + p.z, 0) / zs.length : 0, retained, best, worst };
 }
 const GRADES = ['A+', 'A', 'A', 'B+', 'B+', 'B', 'B', 'C+', 'C+', 'C', 'D+', 'D'];
 const gradePill = g => '<span class="gr gr-' + g.replace('+', 'p') + '">' + g + '</span>';
@@ -928,19 +864,19 @@ function reportRows() {
   T.forEach(t => {
     const g = PICKS.filter(p => p.team === t.c && p.z != null).sort((x, y) => y.z - x.z);
     t.bestL = g.slice(0, 2); t.worstL = g.slice(-2).reverse();
-    t.bestZ = g.length ? g[0].z : -99; t.worstZ = g.length ? g[g.length - 1].z : 99; t.cap = t.hs ? t.tot / t.hs * 100 : 0;
+    t.bestZ = g.length ? g[0].z : -99; t.worstZ = g.length ? g[g.length - 1].z : 99; 
   });
   return T;
 }
 function reportTable() {
   const T = reportRows(), k = st.rSort.k, d = st.rSort.d;
-  const val = { grade: t => -t.rk, name: t => NAME[t.c], tot: t => t.tot, ret: t => t.retained, cap: t => t.cap, best: t => t.bestZ, worst: t => t.worstZ }[k] || (t => t.cnt[k] || 0);
+  const val = { grade: t => -t.rk, name: t => NAME[t.c], tot: t => t.tot, ret: t => t.retained, best: t => t.bestZ, worst: t => t.worstZ }[k] || (t => t.cnt[k] || 0);
   T.sort((a, b) => { const x = val(a), y = val(b); return (typeof x === 'string' ? x.localeCompare(y) : x - y) * d; });
-  const tiers = CORE.TIER_KEYS, cols = [['grade', 'Grade'], ['name', 'Team', 1], ['tot', 'Drafted VAR'], ['ret', 'Still on roster']].concat(tiers.map(x => [x, { steal: 'Steals', great: 'Great', good: 'Good', fair: 'Fair', under: 'Under', poor: 'Poor', dud: 'Duds' }[x], 0, 'th-' + x])).concat([['cap', 'Hindsight'], ['best', 'Best picks', 1], ['worst', 'Worst picks', 1]]);
+  const tiers = CORE.TIER_KEYS, cols = [['grade', 'Grade'], ['name', 'Team', 1], ['tot', 'Drafted VAR'], ['ret', 'Still on roster']].concat(tiers.map(x => [x, { steal: 'Steals', great: 'Great', good: 'Good', fair: 'Fair', under: 'Under', poor: 'Poor', dud: 'Duds' }[x], 0, 'th-' + x])).concat([['best', 'Best picks', 1], ['worst', 'Worst picks', 1]]);
   const pk = (p, pos) => '<div class="small" style="white-space:nowrap"><b>' + esc(p.n) + '</b> <span class="muted">#' + p.pick + '</span> <span class="mono ' + (pos ? 'pos-v' : 'neg-v') + '">' + sgn(p.var) + '</span></div>';
   $('#rtable').innerHTML = '<div class="tablewrap"><table><thead>' + sortHead(cols, st.rSort, 'rsort') + '</thead><tbody>' +
-    T.map(t => '<tr><td>' + gradePill(t.grade) + '</td><td class="l name">' + ico(t.c, 22) + esc(NAME[t.c]) + '</td><td class="mono ' + vcls(t.tot) + '">' + sgn(t.tot) + '</td><td class="mono">' + sgn(t.retained) + '</td>' + tiers.map(x => '<td>' + (t.cnt[x] || 0) + '</td>').join('') + '<td class="mono">' + Math.round(t.cap) + '%</td><td class="l">' + t.bestL.map(p => pk(p, true)).join('') + '</td><td class="l">' + t.worstL.map(p => pk(p, false)).join('') + '</td></tr>').join('') + '</tbody></table></div>' +
-    '<p class="small muted mt">Hindsight is the share of the best possible VAR (see the Hindsight draft tab) that the team’s own draft slots actually produced. Best and worst picks are the two highest and lowest scores against the benchmark.</p>';
+    T.map(t => '<tr><td>' + gradePill(t.grade) + '</td><td class="l name">' + ico(t.c, 22) + esc(NAME[t.c]) + '</td><td class="mono ' + vcls(t.tot) + '">' + sgn(t.tot) + '</td><td class="mono">' + sgn(t.retained) + '</td>' + tiers.map(x => '<td>' + (t.cnt[x] || 0) + '</td>').join('') + '<td class="l">' + t.bestL.map(p => pk(p, true)).join('') + '</td><td class="l">' + t.worstL.map(p => pk(p, false)).join('') + '</td></tr>').join('') + '</tbody></table></div>' +
+    '<p class="small muted mt">Best and worst picks are the two highest and lowest scores against the benchmark.</p>';
 }
 function draftDetail() {
   const el = $('#ddetail');
@@ -976,18 +912,6 @@ function draftDetail() {
     el.innerHTML = '<div class="card"><h2>Average VAR by round</h2><p class="small muted">Later rounds should be worth less. Rounds that beat that pattern are where the league found value.</p>' +
       rows.map(r => '<div class="line"><span>Round ' + r.rd + ' <span class="muted small">(' + r.pos + ' of ' + r.n + ' above replacement)</span></span><span class="mono"><i class="bar ' + (r.avg < 0 ? 'n' : '') + '" style="width:' + Math.round(Math.abs(r.avg) / mx * 140) + 'px"></i> ' + sgn(r.avg) + '</span></div>').join('') + '</div>' +
       '<div class="card"><h2>Goalie timing</h2><div class="tablewrap"><table><thead><tr><th>Pick</th><th class="l">Goalie</th><th class="l">Team</th><th>VAR</th><th class="l">Label</th></tr></thead><tbody>' + gl.map(p => '<tr class="click" data-n="' + esc(p.n) + '"><td>' + p.pick + '</td><td class="l name">' + esc(p.n) + '</td><td class="l">' + esc(NAME[p.team]) + '</td><td class="mono ' + vcls(p.var) + '">' + sgn(p.var) + '</td><td class="l">' + pill(p.lab) + '</td></tr>').join('') + '</tbody></table></div></div>';
-  } else {
-    const all = hsAll(), codes = CODES.slice().sort((x, y) => all[y].total - all[x].total), code = st.hTeam, h = all[code];
-    const mix = (c) => 'F ' + (c.F || 0) + ' · D ' + (c.D || 0) + ' · G ' + (c.G || 0);
-    el.innerHTML = '<div class="card"><h2>Hindsight draft</h2><p class="small muted">If only this team had known today’s VAR, who would it have taken at each of its own picks? Every other team drafts exactly as it did, so a player is only available if nobody else actually took him earlier. The draft must still include at least ' + CORE.HS_MINS.F + ' forwards, ' + CORE.HS_MINS.D + ' defensemen and ' + CORE.HS_MINS.G + ' goalies, and no more than ' + CORE.HS_MAXS.G + ' goalies. To keep it realistic, a drafted player with positive VAR cannot last more than ' + CORE.HS_LATE + ' picks past where he really went, so a player like MacKinnon stays near his real draft spot. Pick a team to see it pick by pick.</p>' +
-      '<div class="tablewrap"><table><thead><tr><th class="l">Team</th><th>Actual VAR</th><th>Hindsight VAR</th><th>Left on the table</th><th>Captured</th><th class="l">Hindsight mix</th></tr></thead><tbody>' +
-      codes.map(c => { const x = all[c]; return '<tr class="click' + (c === code ? ' sel' : '') + '" data-hteam="' + esc(c) + '"><td class="l name">' + ico(c, 22) + esc(NAME[c]) + '</td><td class="mono">' + sgn(x.actualTotal) + '</td><td class="mono">' + sgn(x.total) + '</td><td class="mono">' + f1(x.total - x.actualTotal) + '</td><td class="mono">' + Math.round(x.actualTotal / x.total * 100) + '%</td><td class="l small">' + mix(x.counts) + '</td></tr>'; }).join('') + '</tbody></table></div></div>' +
-      '<div class="card"><div class="row" style="justify-content:space-between"><div class="thead" style="margin:0">' + ico(code, 48) + '<h2 style="margin:0">' + esc(NAME[code]) + ': pick by pick</h2></div><select id="hsel">' + CODES.map(c => '<option value="' + esc(c) + '">' + esc(NAME[c]) + '</option>').join('') + '</select></div>' +
-      '<div class="grid mt">' + stat('Actual draft VAR', sgn(h.actualTotal), vcls(h.actualTotal)) + stat('Hindsight draft VAR', sgn(h.total), vcls(h.total)) + stat('Actual mix', mix(h.actualCounts)) + stat('Hindsight mix', mix(h.counts)) + '</div>' +
-      '<div class="tablewrap mt"><table><thead><tr><th>Pick</th><th class="l">Actual pick</th><th>VAR</th><th class="l">Grade</th><th class="l">Hindsight pick</th><th>VAR</th><th>Gain</th></tr></thead><tbody>' +
-      h.picks.map(r => { const pb = PICKBY[r.actual.n], same = r.actual.n === r.hind.n; return '<tr><td>#' + r.pick + ' <span class="muted small">R' + r.rd + '</span></td><td class="l name">' + esc(r.actual.n) + ' ' + (r.actual.pos !== '?' ? posPill(r.actual.pos) : '') + '</td><td class="mono ' + vcls(r.actual.var) + '">' + sgn(r.actual.var) + '</td><td class="l">' + (pb ? pill(pb.lab) : '') + '</td><td class="l name">' + (same ? '<span class="muted">same player</span>' : esc(r.hind.n) + ' ' + posPill(r.hind.pos)) + '</td><td class="mono ' + vcls(r.hind.var) + '">' + sgn(r.hind.var) + '</td><td class="mono ' + (r.hind.var - r.actual.var > 0.05 ? 'pos-v' : 'muted') + '">' + (same ? '–' : '+' + f1(r.hind.var - r.actual.var)) + '</td></tr>'; }).join('') + '</tbody></table></div>' +
-      '<p class="small muted mt">Hindsight picks are listed best-first within what was still available, so an early slot gets the best player who had not yet been taken. Forwards and defensemen are only limited by the minimums above, so a team may end up with more than 9 forwards or 5 defensemen where those players carried the most VAR.</p></div>';
-    $('#hsel').value = code; $('#hsel').addEventListener('change', e => { st.hTeam = e.target.value; draftDetail(); });
   }
 }
 function dlog() {
@@ -1093,7 +1017,7 @@ function init() {
   $('#tabs').innerHTML = TABS.map(t => '<button data-act="tab" data-v="' + t[0] + '">' + t[1] + '</button>').join('');
   document.addEventListener('click', e => {
     const a = e.target.closest('[data-act]');
-    const r = e.target.closest('tr[data-n]'), tm = e.target.closest('tr[data-team]'), ht = e.target.closest('tr[data-hteam]');
+    const r = e.target.closest('tr[data-n]'), tm = e.target.closest('tr[data-team]');
     if (a) {
       const act = a.dataset.act, v = a.dataset.v;
       if (act === 'tab') { location.hash = v; }
@@ -1113,7 +1037,6 @@ function init() {
       return;
     }
     if (e.target.id === 'modal') { closeModal(); return; }
-    if (ht) { st.hTeam = ht.dataset.hteam; draftDetail(); return; }
     if (tm) { st.team = tm.dataset.team; teamsView(); $('#tdetail').scrollIntoView({ behavior: 'smooth' }); return; }
     if (r) openPlayer(r.dataset.n);
   });
