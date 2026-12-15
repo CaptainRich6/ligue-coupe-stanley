@@ -83,7 +83,7 @@ const CORE = (function () {
   const TEAMS_N = 12;
   const SCORING = { g: 2, a: 1, ppp: 0.5, shp: 0.5, sog: 0.1, hit: 0.1, blk: 0.5, w: 4, otl: 1, so: 3, sv: 0.2, ga: -2 };
   const DEF = { skElig: 0.33, gElig: 0.25, win: { F: 9, D: 9, G: 5 }, fdMethod: 'rank', gMethod: 'lower',
-                blend: 0.5, season: 84, over: { F: null, D: null, G: null }, scoring: Object.assign({}, SCORING) };
+                blend: 0.5, minShare: 0.25, season: 84, over: { F: null, D: null, G: null }, scoring: Object.assign({}, SCORING) };
   const daysBetween = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 86400000);
   const mean = a => a.length ? a.reduce((s, x) => s + x, 0) / a.length : 0;
   const sdev = a => { if (a.length < 2) return 0; const m = mean(a); return Math.sqrt(a.reduce((s, x) => s + (x - m) * (x - m), 0) / (a.length - 1)); };
@@ -186,7 +186,9 @@ const CORE = (function () {
       p.implied = implied; p.projPpg = blended;
       const startShare = p.pos === 'G' ? (p.hasData ? p.share : 0) : 1;
       p.projGames = Math.max(0, p.remaining - p.gamesOut) * startShare;
-      p.rosVar = p.nodata ? 0 : (blended - (base[p.pos] || 0)) * p.projGames;
+      p.lowGP = !p.hasData || p.share < S.minShare;     // too few games for a rest-of-season number: shown as N/A, never recommended
+      if (p.lowGP) { p.rosVar = null; p.projPpg = base[p.pos] || 0; }
+      else p.rosVar = (blended - (base[p.pos] || 0)) * p.projGames;
     }
     const byName = {};
     for (const p of players) byName[p.n] = p;
@@ -197,15 +199,16 @@ const CORE = (function () {
   }
 
   function lineup(roster, key) {
-    const by = pos => roster.filter(p => p.pos === pos).sort((a, b) => b[key] - a[key]);
+    const kv = p => (p[key] == null ? -1e12 : p[key]), tv = p => (p[key] == null ? 0 : p[key]);
+    const by = pos => roster.filter(p => p.pos === pos).sort((a, b) => kv(b) - kv(a));
     const F = by('F'), Dd = by('D'), G = by('G');
     const sF = F.slice(0, SLOTS.F), sD = Dd.slice(0, SLOTS.D), sG = G.slice(0, SLOTS.G);
-    const rest = F.slice(SLOTS.F).concat(Dd.slice(SLOTS.D)).sort((a, b) => b[key] - a[key]);
+    const rest = F.slice(SLOTS.F).concat(Dd.slice(SLOTS.D)).sort((a, b) => kv(b) - kv(a));
     const util = rest.length ? rest[0] : null;
     const starters = sF.concat(sD, sG, util ? [util] : []);
     const used = new Set(starters.map(p => p.n));
     const bench = roster.filter(p => !used.has(p.n));
-    const total = starters.reduce((s, p) => s + p[key], 0);
+    const total = starters.reduce((s, p) => s + tv(p), 0);
     return { F: sF, D: sD, G: sG, util, starters, bench, total };
   }
 
@@ -294,19 +297,20 @@ const CORE = (function () {
   }
   // ---- lineup with waiver fill-ins (for trades) ----
   function lineupFill(roster, key, pool) {
+    const kv = p => (p[key] == null ? -1e12 : p[key]), tv = p => (p[key] == null ? 0 : p[key]);
     const names = new Set(roster.map(p => p.n));
-    const extra = pos => pool.filter(p => p.pos === pos && !names.has(p.n)).sort((a, b) => b[key] - a[key]);
+    const extra = pos => pool.filter(p => p.pos === pos && !names.has(p.n) && p[key] != null).sort((a, b) => kv(b) - kv(a));
     const take = (pos, n) => {
-      const have = roster.filter(p => p.pos === pos).sort((a, b) => b[key] - a[key]);
+      const have = roster.filter(p => p.pos === pos).sort((a, b) => kv(b) - kv(a));
       if (have.length < n) { const ex = extra(pos).slice(0, n - have.length); return { start: have.concat(ex), rest: [] }; }
       return { start: have.slice(0, n), rest: have.slice(n) };
     };
     const f = take('F', SLOTS.F), d = take('D', SLOTS.D), g = take('G', SLOTS.G);
-    let rest = f.rest.concat(d.rest).sort((a, b) => b[key] - a[key]);
-    if (!rest.length) { const used = new Set(f.start.concat(d.start).map(p => p.n)); rest = pool.filter(p => (p.pos === 'F' || p.pos === 'D') && !names.has(p.n) && !used.has(p.n)).sort((a, b) => b[key] - a[key]); }
+    let rest = f.rest.concat(d.rest).sort((a, b) => kv(b) - kv(a));
+    if (!rest.length) { const used = new Set(f.start.concat(d.start).map(p => p.n)); rest = pool.filter(p => (p.pos === 'F' || p.pos === 'D') && !names.has(p.n) && !used.has(p.n) && p[key] != null).sort((a, b) => kv(b) - kv(a)); }
     const util = rest[0] || null;
     const starters = f.start.concat(d.start, g.start, util ? [util] : []);
-    return { starters, total: starters.reduce((s, p) => s + p[key], 0) };
+    return { starters, total: starters.reduce((s, p) => s + tv(p), 0) };
   }
   function evalTrade(R, codeA, giveA, codeB, giveB, pool) {
     const key = 'rosVar';
@@ -517,6 +521,9 @@ const f1 = x => (Math.round(x * 10) / 10).toFixed(1);
 const f2 = x => (Math.round(x * 100) / 100).toFixed(2);
 const sgn = x => (x > 0.049 ? '+' : '') + f1(x);
 const vcls = x => (x >= 0 ? 'pos-v' : 'neg-v');
+const rv = p => (p.rosVar == null ? 'N/A' : sgn(p.rosVar));
+const rvc = p => (p.rosVar == null ? 'muted' : vcls(p.rosVar));
+const ROSV = p => (p.rosVar == null ? 0 : p.rosVar);
 const NAME = {}; Object.keys(DATA.codes).forEach(n => { NAME[DATA.codes[n]] = n; });
 NAME.FA = 'Free agent'; NAME.WA = 'On waivers';
 const CODES = Object.keys(NAME).filter(c => c !== 'FA' && c !== 'WA');
@@ -556,7 +563,7 @@ function teamInfo(code) {
   const ros = CORE.lineup(roster, 'rosVar'), cur = CORE.lineup(roster, 'var');
   return (memo[code] = { roster, ros, cur });
 }
-function avail() { return R.players.filter(p => (p.own === 'FA' || p.own === 'WA') && p.hasData); }
+function avail() { return R.players.filter(p => (p.own === 'FA' || p.own === 'WA') && p.hasData && !p.lowGP); }
 
 function mathBlock(p) {
   const b = p.base, g = p.pos === 'G';
@@ -576,6 +583,7 @@ function mathBlock(p) {
     '<p class="small muted">' + esc(R.info[p.pos]) + '.</p>';
 }
 function rosBlock(p) {
+  if (p.lowGP) return '<h3>Rest of season</h3><p><b>ROS VAR: N/A.</b> ' + esc(p.n) + ' has played ' + p.gp + ' of his team’s ' + p.T + ' games (' + Math.round(p.share * 100) + '%), below the ' + Math.round(S.minShare * 100) + '% minimum, so there is not enough to project and he is never recommended.</p>' + (p.retDate ? '<p class="small"><b>Injury:</b> ' + esc(p.tag || 'tagged') + ', ' + (p.retDate > DATA.seasonEnd ? 'out for the rest of the season' : 'back about ' + fdate(p.retDate)) + ' (' + esc(p.retConf) + ' confidence). ' + esc(p.retNote || '') + '</p>' : '');
   return '<h3>Rest of season</h3>' +
     '<div class="line"><span>Projected ppg (' + Math.round(S.blend * 100) + '% current, ' + (100 - Math.round(S.blend * 100)) + '% ESPN rank estimate)</span><b class="mono">' + f2(p.projPpg) + (p.implied != null ? ' <span class="muted small">(rank est. ' + f2(p.implied) + ')</span>' : '') + '</b></div>' +
     '<div class="line"><span>Team games left (' + S.season + ' − ' + p.T + ')</span><b class="mono">' + p.remaining + '</b></div>' +
@@ -596,7 +604,7 @@ function openPlayer(n) {
   m.innerHTML = '<div class="sheet" role="dialog" aria-label="' + esc(n) + '"><button class="x" data-act="close">Close</button>' +
     '<h2>' + esc(n) + ' ' + posPill(p.pos) + '</h2>' +
     '<p class="muted">' + esc(p.nhl) + ' · ' + esc(NAME[p.own] || p.own) + (p.tag ? ' ' + injBadge(p) : '') + '</p>' +
-    '<div class="grid">' + stat('VAR (rank ' + (p.rank || '–') + ')', sgn(p.var), vcls(p.var)) + stat('ppg', f2(p.ppg)) + stat('Rest-of-season VAR', sgn(p.rosVar), vcls(p.rosVar)) + stat('ESPN ROS rank (Dec 11)', p.r11 || '–') + '</div>' +
+    '<div class="grid">' + stat('VAR (rank ' + (p.rank || '–') + ')', sgn(p.var), vcls(p.var)) + stat('ppg', f2(p.ppg)) + stat('ROS VAR', rv(p), rvc(p)) + stat('ESPN ROS rank (Dec 11)', p.r11 || '–') + '</div>' +
     mathBlock(p) + rosBlock(p) +
     (dp ? '<h3>Draft</h3><div class="line"><span>Pick ' + dp.pick + ' (round ' + dp.rd + ') by ' + esc(NAME[dp.team]) + '</span><span>' + pill(dp.lab) + '</span></div>' + (dp.z != null ? '<p class="small muted">Next ' + dp.W + ' picks averaged ' + sgn(dp.mean) + ' VAR; this pick sits ' + f1(dp.z) + ' standard deviations ' + (dp.z >= 0 ? 'above' : 'below') + '.</p>' : '') : '') +
     '</div>';
@@ -627,10 +635,10 @@ function playersTable() {
   else if (st.owner !== 'ALL') L = L.filter(p => p.own === st.owner);
   if (st.inj) L = L.filter(p => p.tag);
   const k = st.sort, d = st.dir;
-  L.sort((a, b) => { let x = a[k], y = b[k]; if (k === 'name') { x = a.n; y = b.n; } if (x == null) x = 9999; if (y == null) y = 9999; return (typeof x === 'string' ? x.localeCompare(y) : x - y) * d; });
+  L.sort((a, b) => { let x = a[k], y = b[k]; if (k === 'name') { x = a.n; y = b.n; } if (x == null && y == null) return 0; if (x == null) return 1; if (y == null) return -1; return (typeof x === 'string' ? x.localeCompare(y) : x - y) * d; });
   $('#pcount').textContent = L.length + ' players · VAR uses your settings from the VAR Lab tab. Tap a row for the full breakdown.';
   $('#phead').innerHTML = PCOLS.map(c => '<th class="' + (c[2] ? 'l' : '') + '" data-act="sort" data-v="' + c[0] + '">' + c[1] + (st.sort === c[0] ? (st.dir < 0 ? ' ▼' : ' ▲') : '') + '</th>').join('');
-  $('#pbody').innerHTML = L.map(p => '<tr class="click" data-n="' + esc(p.n) + '"><td>' + (p.rank || '') + '</td><td class="l name">' + esc(p.n) + injBadge(p) + '</td><td>' + posPill(p.pos) + '</td><td>' + esc(p.nhl) + '</td><td>' + ownerLabel(p.own) + '</td><td class="mono">' + p.gp + '</td><td class="mono">' + f2(p.ppg) + '</td><td class="mono ' + vcls(p.var) + '">' + sgn(p.var) + '</td><td class="mono ' + vcls(p.rosVar) + '">' + sgn(p.rosVar) + '</td><td class="mono">' + (p.r11 || '–') + '</td></tr>').join('');
+  $('#pbody').innerHTML = L.map(p => '<tr class="click" data-n="' + esc(p.n) + '"><td>' + (p.rank || '') + '</td><td class="l name">' + esc(p.n) + injBadge(p) + '</td><td>' + posPill(p.pos) + '</td><td>' + esc(p.nhl) + '</td><td>' + ownerLabel(p.own) + '</td><td class="mono">' + p.gp + '</td><td class="mono">' + f2(p.ppg) + '</td><td class="mono ' + vcls(p.var) + '">' + sgn(p.var) + '</td><td class="mono ' + rvc(p) + '">' + rv(p) + '</td><td class="mono">' + (p.r11 || '–') + '</td></tr>').join('');
 }
 
 /* ---------- VAR Lab ---------- */
@@ -640,7 +648,7 @@ const EXPL = [
   ['Forward and defenseman baselines', '<p>The league starts 9 forwards and 5 defensemen per team across 12 teams, so the replacement-level player is the 108th forward and the 60th defenseman, ranked by ppg across rostered players and free agents together. To avoid one player setting the bar, the baseline is the average of the 9 players around that rank. Only players who have played at least a set share of their team’s games count (33% by default), so a three-game hot streak cannot move it.</p>'],
   ['Goalies', '<p>Goalies are two of sixteen starting slots, but their points swing far more than skaters’. Using the 24th-best goalie as the baseline makes goalies a fifth or more of all value (their slots are one-eighth of the lineup) and puts goalies at the very top of the ranking. Free-agent goalies are also much better than the 24th-best rostered one, so a waiver pickup would look valuable.</p><p>The default fixes both: the baseline is the lower of (a) the level that makes goalies one-eighth of all VAR and (b) the best free-agent goalie’s ppg. Today that is the best free agent, so he is worth about zero, as a replacement should be. You can switch methods in the controls below.</p>'],
   ['Injuries and missed games', '<p>Injury-tagged players get an estimated return date from public injury reports (team announcements, NHL.com, MoneyPuck, Covers, ESPN and PuckPedia). Each estimate carries a confidence level and a note in the player card. Games out are the days until return, multiplied by the team’s remaining games per day. Where no report was found, a default is used (IR: 14 days, out: 7 days, day-to-day: 2 days) and it is marked low confidence.</p>'],
-  ['Rest-of-season projection', '<p>Rest-of-season VAR = (projected ppg − baseline) × projected games. Projected ppg blends the player’s season ppg with an estimate from ESPN’s Dec 11 rest-of-season rank (50/50 by default; change it in the controls). The rank estimate maps each ESPN position rank to the ppg at the same percentile among ranked players of that position. Players ESPN left out of its top 250 fall back to the replacement baseline, unless they are injured, in which case their own ppg is used. Games left are 84 minus team games played. For goalies, projected starts are games left times the goalie’s share of his team’s games so far.</p>'],
+  ['Rest-of-season projection', '<p>Rest-of-season VAR = (projected ppg − baseline) × projected games. Projected ppg blends the player’s season ppg with an estimate from ESPN’s Dec 11 rest-of-season rank (50/50 by default; change it in the controls). The rank estimate maps each ESPN position rank to the ppg at the same percentile among ranked players of that position. Players ESPN left out of its top 250 fall back to the replacement baseline, unless they are injured, in which case their own ppg is used. Games left are 84 minus team games played. A player who has appeared in less than 25% of his team’s games (starts, for goalies) gets no ROS VAR at all (shown as N/A), because a few games say too little. He is also never recommended in upgrades, trade searches or as a fill-in. The cutoff is adjustable in the controls. For goalies, projected starts are games left times the goalie’s share of his team’s games so far.</p>'],
   ['Draft labels', '<p>Each pick is compared with the average VAR of the next picks: 7 in round 1, rising by one per round to a maximum of 12. The gap is measured in standard deviations (z). Steal: z of 2.0 or more. Great pick: 1.5 to 2.0. Good pick: 0.75 to 1.5. Fair value: within 0.75. Underwhelming: 0.75 to 1.3 below. Poor pick: 1.3 to 2.5 below. Dud: 2.5 or more below. The last four picks are too late to judge. Each pick also lists up to three players from the next 12 picks who had higher VAR.</p>'],
   ['Transactions', '<p>Adds and drops are only flagged when the player stayed on the roster for two weeks or more, because a shorter stay was probably a lineup plug. A pickup is noted when the player has VAR above 5 and was kept. A drop is noted when the player has VAR above 5 and the team never got him back. Moves less than two weeks old are too recent to grade. Trades are scored by net VAR: “good move” at +8 or more, “would take back” at −8 or less, and big win or big miss at ±20. All of this uses full-season VAR (the data has no day-by-day stats), so part of the VAR came before the move.</p>'],
   ['Trade analyzer', '<p>A trade is judged by what it does to each team’s best lineup (9 forwards, 5 defensemen, 2 goalies and a Util slot), not by adding up player values. Each lineup is rebuilt from the roster after the swap using rest-of-season VAR. If a trade leaves a team short at a position, the best available free agent fills the hole. The “find trades” button tests every 1-for-1 and 2-for-1 swap between your team and each other team, using each side’s 16 most valuable players, and lists the ones that improve both lineups.</p>'],
@@ -660,6 +668,7 @@ function labView() {
     cp('c-wd', 'Defenseman baseline window (players)', S.win.D, 'min="1" max="31"') +
     cp('c-wg', 'Goalie baseline window (players)', S.win.G, 'min="1" max="15"') +
     cp('c-season', 'Season length (games)', S.season, 'min="60" max="100"') +
+    cp('c-ms', 'Minimum share of team games for ROS VAR and recommendations (%)', Math.round(S.minShare * 100), 'min="0" max="100"') +
     '<div><label for="c-fd">Forward and defenseman baseline</label><select id="c-fd"><option value="rank">Rank window (108th F, 60th D)</option><option value="fa">Best 3 free agents</option></select></div>' +
     '<div><label for="c-gm">Goalie baseline</label><select id="c-gm"><option value="lower">Lower of 1/8 solve and best free agent</option><option value="rank">Rank window (24th goalie)</option><option value="eq">Solved so goalies are 1/8 of value</option><option value="fa">Best 3 free-agent goalies</option></select></div>' +
     '<div><label for="c-bl">Rest-of-season blend: ' + Math.round(S.blend * 100) + '% season ppg, ' + (100 - Math.round(S.blend * 100)) + '% ESPN rank estimate</label><input type="range" id="c-bl" min="0" max="100" value="' + Math.round(S.blend * 100) + '"></div>' +
@@ -676,6 +685,7 @@ function labView() {
   num('c-sk', v => { if (!isNaN(v)) S.skElig = cl(v, 0, 100) / 100; }); num('c-g', v => { if (!isNaN(v)) S.gElig = cl(v, 0, 100) / 100; });
   num('c-wf', v => { if (!isNaN(v)) S.win.F = cl(Math.round(v), 1, 31); }); num('c-wd', v => { if (!isNaN(v)) S.win.D = cl(Math.round(v), 1, 31); }); num('c-wg', v => { if (!isNaN(v)) S.win.G = cl(Math.round(v), 1, 15); });
   num('c-season', v => { if (!isNaN(v)) S.season = cl(Math.round(v), 1, 120); });
+  num('c-ms', v => { if (!isNaN(v)) S.minShare = cl(v, 0, 100) / 100; });
   ['F', 'D', 'G'].forEach(k => num('o-' + k, (v, raw) => { S.over[k] = raw === '' || isNaN(v) ? null : v; }));
   $('#c-fd').addEventListener('change', e => { S.fdMethod = e.target.value; recompute(); labOut(); });
   $('#c-gm').addEventListener('change', e => { S.gMethod = e.target.value; recompute(); labOut(); });
@@ -740,29 +750,29 @@ function teamsView() {
 }
 function slotRow(label, p, key) {
   if (!p) return '<tr><td class="l">' + label + '</td><td class="l muted" colspan="5">Empty</td></tr>';
-  return '<tr class="click" data-n="' + esc(p.n) + '"><td class="l"><b>' + label + '</b></td><td class="l name">' + esc(p.n) + injBadge(p) + '</td><td class="mono">' + f2(p.ppg) + '</td><td class="mono ' + vcls(p.var) + '">' + sgn(p.var) + '</td><td class="mono ' + vcls(p.rosVar) + '">' + sgn(p.rosVar) + '</td><td class="mono">' + p.gamesOut + '</td></tr>';
+  return '<tr class="click" data-n="' + esc(p.n) + '"><td class="l"><b>' + label + '</b></td><td class="l name">' + esc(p.n) + injBadge(p) + '</td><td class="mono">' + f2(p.ppg) + '</td><td class="mono ' + vcls(p.var) + '">' + sgn(p.var) + '</td><td class="mono ' + rvc(p) + '">' + rv(p) + '</td><td class="mono">' + p.gamesOut + '</td></tr>';
 }
 function teamDetail() {
   const c = st.team, ti = teamInfo(c), L = ti.ros, row = st.rows.find(r => r.c === c), s = stand()[c];
-  const weakest = L.starters.slice().sort((a, b) => a.rosVar - b.rosVar)[0];
+  const weakest = L.starters.slice().sort((a, b) => ROSV(a) - ROSV(b))[0];
   const av = avail().filter(p => p.rosVar > 0);
   const upFor = p => { const pool = av.filter(x => p.pos === x.pos || (L.util && p.n === L.util.n && x.pos !== 'G')).sort((a, b) => b.rosVar - a.rosVar); return pool[0]; };
   const up = weakest ? upFor(weakest) : null;
-  const strongest = L.starters.slice().sort((a, b) => b.rosVar - a.rosVar)[0];
+  const strongest = L.starters.slice().sort((a, b) => ROSV(b) - ROSV(a))[0];
   const mine = TXR.filter(r => r.team === c && r.kind === 'tx');
   const trades = TXR.filter(r => r.team === c && r.kind === 'trade');
   let html = '<div class="card"><h2>' + esc(NAME[c]) + '</h2><div class="grid">' + stat('ROS lineup VAR (rank ' + row.rk + ')', f1(L.total), vcls(L.total)) + stat('Lineup VAR now (rank ' + row.crk + ')', f1(ti.cur.total), vcls(ti.cur.total)) + stat(s[4] == null ? 'Record' : 'Record / playoff %', s[0] + '-' + s[1] + (s[4] == null ? '' : ' / ' + s[4] + '%')) + stat('Points for', s[2]) + '</div>' +
-    '<div class="note mt"><b>Scouting report.</b> ' + (strongest ? 'The biggest weapon is ' + esc(strongest.n) + ' (' + sgn(strongest.rosVar) + ' rest-of-season VAR). ' : '') +
-    (weakest ? 'The weakest starting slot is ' + esc(weakest.n) + ' (' + posPill(weakest.pos) + ' ' + sgn(weakest.rosVar) + ')' + (up && up.rosVar > weakest.rosVar ? ', and the best available upgrade is ' + esc(up.n) + ' (' + sgn(up.rosVar) + ', ' + esc(NAME[up.own] || up.own) + '), worth about ' + f1(up.rosVar - weakest.rosVar) + ' VAR. ' : ', and no available player beats him. ') : '') +
+    '<div class="note mt"><b>Scouting report.</b> ' + (strongest ? 'The biggest weapon is ' + esc(strongest.n) + ' (' + rv(strongest) + ' ROS VAR). ' : '') +
+    (weakest ? 'The weakest starting slot is ' + esc(weakest.n) + ' (' + posPill(weakest.pos) + ' ' + rv(weakest) + ')' + (up && up.rosVar > ROSV(weakest) ? ', and the best available upgrade is ' + esc(up.n) + ' (' + sgn(up.rosVar) + ', ' + esc(NAME[up.own] || up.own) + '), worth about ' + f1(up.rosVar - ROSV(weakest)) + ' ROS VAR. ' : ', and no available player beats him. ') : '') +
     'Of ' + mine.length + ' add or drop moves, ' + mine.filter(r => r.kept).length + ' pickups above ' + CORE.VAR_MIN + ' VAR were kept and ' + mine.filter(r => r.regret).length + ' dropped producers (above ' + CORE.VAR_MIN + ' VAR) were never regained.</div></div>';
   if (st.tTab === 'lineup') {
     html += '<div class="card"><h2>Best lineup (rest of season)</h2><div class="tablewrap"><table><thead><tr><th class="l">Slot</th><th class="l">Player</th><th>PPG</th><th>VAR</th><th>ROS VAR</th><th>Games out</th></tr></thead><tbody>' +
       L.F.map((p, i) => slotRow('F' + (i + 1), p)).join('') + L.D.map((p, i) => slotRow('D' + (i + 1), p)).join('') + L.G.map((p, i) => slotRow('G' + (i + 1), p)).join('') + slotRow('Util', L.util) + '</tbody></table></div>' +
-      '<h3>Bench and injured</h3><div class="tablewrap"><table><tbody>' + L.bench.map(p => '<tr class="click" data-n="' + esc(p.n) + '"><td class="l name">' + esc(p.n) + injBadge(p) + '</td><td>' + posPill(p.pos) + '</td><td class="mono ' + vcls(p.var) + '">' + sgn(p.var) + '</td><td class="mono ' + vcls(p.rosVar) + '">' + sgn(p.rosVar) + '</td></tr>').join('') + '</tbody></table></div></div>';
+      '<h3>Bench and injured</h3><div class="tablewrap"><table><tbody>' + L.bench.map(p => '<tr class="click" data-n="' + esc(p.n) + '"><td class="l name">' + esc(p.n) + injBadge(p) + '</td><td>' + posPill(p.pos) + '</td><td class="mono ' + vcls(p.var) + '">' + sgn(p.var) + '</td><td class="mono ' + rvc(p) + '">' + rv(p) + '</td></tr>').join('') + '</tbody></table></div></div>';
   } else if (st.tTab === 'upgrades') {
     const byPos = pos => av.filter(p => p.pos === pos).sort((a, b) => b.rosVar - a.rosVar).slice(0, 5);
-    const wk = pos => L[pos].slice().sort((a, b) => a.rosVar - b.rosVar)[0];
-    html += '<div class="card"><h2>Best available players vs your weakest starters</h2>' + ['F', 'D', 'G'].map(pos => { const w = wk(pos); return '<h3>' + posPill(pos) + ' weakest starter: ' + (w ? esc(w.n) + ' (' + sgn(w.rosVar) + ')' : 'none') + '</h3><div class="tablewrap"><table><tbody>' + byPos(pos).map(p => '<tr class="click" data-n="' + esc(p.n) + '"><td class="l name">' + esc(p.n) + injBadge(p) + '</td><td>' + ownerLabel(p.own) + '</td><td class="mono">' + f2(p.ppg) + '</td><td class="mono ' + vcls(p.rosVar) + '">' + sgn(p.rosVar) + '</td><td class="mono ' + (w && p.rosVar > w.rosVar ? 'pos-v' : 'muted') + '">' + (w ? (p.rosVar > w.rosVar ? '+' + f1(p.rosVar - w.rosVar) + ' vs starter' : 'no gain') : '') + '</td></tr>').join('') + '</tbody></table></div>'; }).join('') + '</div>';
+    const wk = pos => L[pos].slice().sort((a, b) => ROSV(a) - ROSV(b))[0];
+    html += '<div class="card"><h2>Best available players vs your weakest starters (ROS VAR)</h2><p class="small muted">Only players who have played at least ' + Math.round(S.minShare * 100) + '% of their team’s games are listed.</p>' + ['F', 'D', 'G'].map(pos => { const w = wk(pos); return '<h3>' + posPill(pos) + ' weakest starter: ' + (w ? esc(w.n) + ' (' + rv(w) + ')' : 'none') + '</h3><div class="tablewrap"><table><tbody>' + byPos(pos).map(p => '<tr class="click" data-n="' + esc(p.n) + '"><td class="l name">' + esc(p.n) + injBadge(p) + '</td><td>' + ownerLabel(p.own) + '</td><td class="mono">' + f2(p.ppg) + '</td><td class="mono ' + rvc(p) + '">' + rv(p) + '</td><td class="mono ' + (w && p.rosVar > ROSV(w) ? 'pos-v' : 'muted') + '">' + (w ? (p.rosVar > ROSV(w) ? '+' + f1(p.rosVar - ROSV(w)) + ' vs starter' : 'no gain') : '') + '</td></tr>').join('') + '</tbody></table></div>'; }).join('') + '</div>';
   } else {
     const all = mine.concat(trades).sort((a, b) => a.t < b.t ? 1 : -1);
     const kept = mine.filter(r => r.kept), regrets = mine.filter(r => r.regret), plugs = mine.filter(r => r.add && r.plug);
@@ -846,13 +856,13 @@ function dlog() {
 /* ---------- Trades ---------- */
 function tradePane(side, code) {
   const sel = side === 'A' ? st.selA : st.selB;
-  const L = teamPlayers(code).filter(p => p.hasData).sort((a, b) => b.rosVar - a.rosVar);
-  return L.map(p => '<label class="plrow"><input type="checkbox" data-side="' + side + '" data-n="' + esc(p.n) + '"' + (sel.has(p.n) ? ' checked' : '') + '><span class="flex1"><b>' + esc(p.n) + '</b> ' + posPill(p.pos) + injBadge(p) + '</span><span class="mono ' + vcls(p.rosVar) + '">' + sgn(p.rosVar) + '</span></label>').join('');
+  const L = teamPlayers(code).filter(p => p.hasData).sort((a, b) => ROSV(b) - ROSV(a));
+  return '<div class="small muted" style="display:flex;justify-content:space-between;padding:6px 10px;border-bottom:1px solid var(--line)"><span>Tick the players this team gives up</span><b>ROS VAR</b></div>' + L.map(p => '<label class="plrow"><input type="checkbox" data-side="' + side + '" data-n="' + esc(p.n) + '"' + (sel.has(p.n) ? ' checked' : '') + '><span class="flex1"><b>' + esc(p.n) + '</b> ' + posPill(p.pos) + injBadge(p) + '</span><span class="mono ' + rvc(p) + '">' + rv(p) + '</span></label>').join('');
 }
 function tradesView() {
   if (st.tA === st.tB) st.tB = CODES.find(c => c !== st.tA);
   const opts = v => CODES.map(c => '<option value="' + esc(c) + '"' + (c === v ? ' selected' : '') + '>' + esc(NAME[c]) + '</option>').join('');
-  $('#main').innerHTML = '<div class="card"><h2>Trade analyzer</h2><p class="muted small">Tick the players each side gives up. The page rebuilds both best lineups (rest-of-season VAR) and shows what changes. Missing slots are filled from free agents.</p>' +
+  $('#main').innerHTML = '<div class="card"><h2>Trade analyzer</h2><p class="muted small">Tick the players each side gives up. The page rebuilds both best lineups and shows the change in ROS VAR (rest-of-season value above replacement). Missing slots are filled from free agents. Players with under ' + Math.round(S.minShare * 100) + '% of their team’s games played show N/A and are never used as fill-ins or suggestions.</p>' +
     '<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(280px,1fr))"><div><select id="ta" style="width:100%">' + opts(st.tA) + '</select><div class="tablewrap mt" style="max-height:340px;overflow:auto" id="pa">' + tradePane('A', st.tA) + '</div></div>' +
     '<div><select id="tb" style="width:100%">' + opts(st.tB) + '</select><div class="tablewrap mt" style="max-height:340px;overflow:auto" id="pb">' + tradePane('B', st.tB) + '</div></div></div></div>' +
     '<div id="tres"></div><div class="card"><h2>Find trades that help both teams</h2><p class="small muted">Searches every 1-for-1 and 2-for-1 swap between ' + '<b id="dname"></b>' + ' and each other team (each side’s 16 most valuable players) and lists the ones that improve both lineups, best for the smaller winner first.</p><button class="btn" data-act="deals">Find trades</button><div id="deals" class="mt"></div></div>';
@@ -865,13 +875,13 @@ function tradeResult() {
   const el = $('#tres'); if (!el) return;
   if (!st.selA.size || !st.selB.size) { el.innerHTML = '<div class="card note">Pick at least one player on each side to see the effect.</div>'; return; }
   const r = CORE.evalTrade(R, st.tA, Array.from(st.selA), st.tB, Array.from(st.selB), avail());
-  const box = (code, x, got) => '<div class="stat"><span>' + esc(NAME[code]) + '</span><b class="' + vcls(x.d) + '">' + sgn(x.d) + ' VAR</b><span>Best lineup ' + f1(x.before) + ' → ' + f1(x.after) + '</span><div class="small mt">' + (x.in.length ? '<b>Enters lineup:</b> ' + x.in.map(p => esc(p.n)).join(', ') + '<br>' : '') + (x.out.length ? '<b>Leaves lineup:</b> ' + x.out.map(p => esc(p.n)).join(', ') : '') + '</div></div>';
+  const box = (code, x, got) => '<div class="stat"><span>' + esc(NAME[code]) + '</span><b class="' + vcls(x.d) + '">' + sgn(x.d) + ' ROS VAR</b><span>Best lineup ROS VAR: ' + f1(x.before) + ' → ' + f1(x.after) + '</span><div class="small mt">' + (x.in.length ? '<b>Enters lineup:</b> ' + x.in.map(p => esc(p.n)).join(', ') + '<br>' : '') + (x.out.length ? '<b>Leaves lineup:</b> ' + x.out.map(p => esc(p.n)).join(', ') : '') + '</div></div>';
   const msg = r.A.d > 0.5 && r.B.d > 0.5 ? 'Both lineups improve, so this is a win-win.' : r.A.d > 0.5 && r.B.d <= 0.5 ? esc(NAME[st.tA]) + ' gains and ' + esc(NAME[st.tB]) + ' does not.' : r.B.d > 0.5 && r.A.d <= 0.5 ? esc(NAME[st.tB]) + ' gains and ' + esc(NAME[st.tA]) + ' does not.' : 'Neither lineup improves.';
   el.innerHTML = '<div class="card"><h2>Result</h2><div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr))">' + box(st.tA, r.A) + box(st.tB, r.B) + '</div><p class="mt"><b>' + msg + '</b></p></div>';
 }
 function dealsOut() {
   const el = $('#deals'); if (!el || !st.deals) return;
-  el.innerHTML = st.deals.length ? st.deals.map((d, i) => '<div class="tx"><div class="row" style="justify-content:space-between"><span><b>' + esc(NAME[d.other]) + '</b></span><span class="mono"><span class="pos-v">' + sgn(d.dA) + '</span> you · <span class="pos-v">' + sgn(d.dB) + '</span> them</span></div><div class="small">Give ' + d.giveA.map(esc).join(' + ') + ' for ' + d.giveB.map(esc).join(' + ') + '</div><button class="chip" data-act="loaddeal" data-v="' + i + '">Load in analyzer</button></div>').join('') : '<p class="muted">No swap improves both lineups.</p>';
+  el.innerHTML = st.deals.length ? st.deals.map((d, i) => '<div class="tx"><div class="row" style="justify-content:space-between"><span><b>' + esc(NAME[d.other]) + '</b></span><span class="mono"><span class="pos-v">' + sgn(d.dA) + '</span> you · <span class="pos-v">' + sgn(d.dB) + '</span> them <span class="small muted">ROS VAR</span></span></div><div class="small">Give ' + d.giveA.map(esc).join(' + ') + ' for ' + d.giveB.map(esc).join(' + ') + '</div><button class="chip" data-act="loaddeal" data-v="' + i + '">Load in analyzer</button></div>').join('') : '<p class="muted">No swap improves both lineups.</p>';
 }
 
 /* ---------- Playoffs ---------- */
