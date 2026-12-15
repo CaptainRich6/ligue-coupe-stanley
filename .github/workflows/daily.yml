@@ -14,15 +14,15 @@ permissions:
   contents: write
   pages: write
   id-token: write
+  actions: read
 concurrency:
   group: refresh
   cancel-in-progress: false
 jobs:
-  refresh:
+  build:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+    outputs:
+      refresh: ${{ steps.refresh.outcome }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -47,10 +47,17 @@ jobs:
       - uses: actions/upload-pages-artifact@v3
         with:
           path: docs
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - id: deployment
         uses: actions/deploy-pages@v4
       - name: Report a failed refresh
-        if: steps.refresh.outcome == 'failure'
+        if: needs.build.outputs.refresh == 'failure'
         run: |
-          echo "The data refresh failed, so the site is still showing the last good data. Open the 'Refresh data' step above to see why."
+          echo "The data refresh failed, so the site is still showing the last good data. Open the 'Refresh data' step in the build job to see why."
           exit 1
