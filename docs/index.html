@@ -326,31 +326,63 @@ const CORE = (function () {
     const diff = (b, a) => ({ in: a.starters.filter(p => !b.starters.some(x => x.n === p.n)), out: b.starters.filter(p => !a.starters.some(x => x.n === p.n)) });
     return { A: { before: bA.total, after: aA.total, d: aA.total - bA.total, ...diff(bA, aA) }, B: { before: bB.total, after: aB.total, d: aB.total - bB.total, ...diff(bB, aB) } };
   }
-  function findDeals(R, codeA, pool, limit) {
-    const key = 'rosVar', out = [];
+  // ---- positional needs ----
+  function posStrength(starters) { const s = { F: 0, D: 0, G: 0 }; starters.forEach(p => { if (s[p.pos] != null) s[p.pos] += p[ 'rosVar' ] == null ? 0 : p.rosVar; }); return s; }
+  function teamNeeds(R, pool) {
+    // strength of each position = ROS VAR of the starters at that position in the team's best lineup
+    const codes = Object.keys(R.teamsSeen), S = {}, stat = {}, out = {};
+    codes.forEach(c => { S[c] = posStrength(lineupFill(R.players.filter(p => p.own === c), 'rosVar', pool).starters); });
+    ['F', 'D', 'G'].forEach(pos => { const v = codes.map(c => S[c][pos]); stat[pos] = { m: mean(v), sd: sdev(v) || 1 }; });
+    codes.forEach(c => {
+      out[c] = {};
+      ['F', 'D', 'G'].forEach(pos => {
+        const z = (stat[pos].m - S[c][pos]) / stat[pos].sd;                                   // positive: weaker than the league average
+        out[c][pos] = { s: S[c][pos], needZ: z, rank: 1 + codes.filter(o => S[o][pos] > S[c][pos]).length, w: Math.min(2, Math.max(0.5, 1 + 0.5 * z)) };
+      });
+    });
+    return out;
+  }
+  function findDeals(R, codeA, pool, limit, opts) {
+    opts = opts || {}; const useNeeds = opts.needs !== false, target = opts.target || null;
+    const key = 'rosVar', out = [], needs = teamNeeds(R, pool);
     const rA = R.players.filter(p => p.own === codeA && p.rosVar > 0).sort((a, b) => b.rosVar - a.rosVar).slice(0, 16);
     const fullA = R.players.filter(p => p.own === codeA);
     const base = {};
     const baseOf = code => base[code] || (base[code] = lineupFill(R.players.filter(p => p.own === code), key, pool).total);
     const bAtot = baseOf(codeA);
     for (const codeB of Object.keys(R.teamsSeen)) {
-      if (codeB === codeA) continue;
+      if (codeB === codeA || (target && codeB !== target)) continue;
       const fullB = R.players.filter(p => p.own === codeB);
       const rB = fullB.filter(p => p.rosVar > 0).sort((a, b) => b.rosVar - a.rosVar).slice(0, 16);
       const bBtot = baseOf(codeB);
       const tryDeal = (ga, gb) => {
         const gA = new Set(ga.map(p => p.n)), gB = new Set(gb.map(p => p.n));
         const nA = fullA.filter(p => !gA.has(p.n)).concat(gb), nB = fullB.filter(p => !gB.has(p.n)).concat(ga);
-        const dA = lineupFill(nA, key, pool).total - bAtot, dB = lineupFill(nB, key, pool).total - bBtot;
-        if (dA > 0.5 && dB > 0.5) out.push({ other: codeB, giveA: ga.map(p => p.n), giveB: gb.map(p => p.n), dA, dB, score: Math.min(dA, dB) });
+        const la = lineupFill(nA, key, pool), lb = lineupFill(nB, key, pool), dA = la.total - bAtot, dB = lb.total - bBtot;
+        if (dA > 0.5 && dB > 0.5) {
+          const sa = posStrength(la.starters), sb = posStrength(lb.starters), dsA = {}, dsB = {};
+          let fitA = 0, fitB = 0, mvA = 1e-9, mvB = 1e-9;
+          ['F', 'D', 'G'].forEach(pos => {
+            dsA[pos] = sa[pos] - needs[codeA][pos].s; dsB[pos] = sb[pos] - needs[codeB][pos].s;
+            fitA += needs[codeA][pos].needZ * dsA[pos]; mvA += Math.abs(dsA[pos]);       // value moving toward weak positions counts for, away from them counts against
+            fitB += needs[codeB][pos].needZ * dsB[pos]; mvB += Math.abs(dsB[pos]);
+          });
+          fitA /= mvA; fitB /= mvB;                                                         // average need-z of the value that moves, about -2 to +2
+          const mult = f => Math.min(1.5, Math.max(0.5, 1 + 0.25 * f));
+          let nsA = dA * mult(fitA), nsB = dB * mult(fitB);                                 // real lineup gain, tilted by up to 50% for positional need
+          if (!useNeeds) { nsA = dA; nsB = dB; }
+          const fillA = ['F', 'D', 'G'].filter(pos => needs[codeA][pos].needZ > 0.5 && dsA[pos] > 1), fillB = ['F', 'D', 'G'].filter(pos => needs[codeB][pos].needZ > 0.5 && dsB[pos] > 1);
+          out.push({ other: codeB, giveA: ga.map(p => p.n), giveB: gb.map(p => p.n), dA, dB, nsA, nsB, fitA, fitB, dsA, dsB, fillA, fillB, score: Math.min(nsA, nsB) });
+        }
       };
       for (const x of rA) for (const y of rB) tryDeal([x], [y]);
       for (let i = 0; i < rA.length; i++) for (let j = i + 1; j < rA.length; j++) for (const y of rB) tryDeal([rA[i], rA[j]], [y]);
       for (let i = 0; i < rB.length; i++) for (let j = i + 1; j < rB.length; j++) for (const x of rA) tryDeal([x], [rB[i], rB[j]]);
     }
-    out.sort((a, b) => b.score - a.score || (b.dA + b.dB) - (a.dA + a.dB));
-    const per = {}, pick = [];
-    for (const d of out) { per[d.other] = (per[d.other] || 0) + 1; if (per[d.other] <= 3) pick.push(d); if (pick.length >= (limit || 12)) break; }
+    out.sort((a, b) => b.score - a.score || (b.nsA + b.nsB) - (a.nsA + a.nsB));
+    const per = {}, pick = [], cap = target ? (limit || 12) : 3;
+    for (const d of out) { per[d.other] = (per[d.other] || 0) + 1; if (per[d.other] <= cap) pick.push(d); if (pick.length >= (limit || 12)) break; }
+    pick.needs = needs;
     return pick;
   }
 
@@ -513,7 +545,7 @@ const CORE = (function () {
   }
   const parse = { parseStats, parseRanks, parseTx, parseNhlGames };
 
-  return { TIER_KEYS, TIER_NAMES, TIER_SHARE, winsor, parse, lineupFill, evalTrade, findDeals, simulate, SCORING, KEEP_DAYS, VAR_MIN, compute, lineup, evalTx, draftAnalysis, labelOf, DEF, SLOTS, daysBetween };
+  return { teamNeeds, TIER_KEYS, TIER_NAMES, TIER_SHARE, winsor, parse, lineupFill, evalTrade, findDeals, simulate, SCORING, KEEP_DAYS, VAR_MIN, compute, lineup, evalTx, draftAnalysis, labelOf, DEF, SLOTS, daysBetween };
 })();
 
 
@@ -550,7 +582,10 @@ function recompute() {
   TXR = CORE.evalTx(R, DATA);
   memo = {};
 }
-const st = { pSort: { k: 'ros', d: -1 }, rSort: { k: 'tot', d: -1 }, tA: 'ASS', tB: 'MTL', selA: new Set(), selB: new Set(), deals: null, pw: { weeks: 10, sd: 26, spots: 8, sims: 2000 }, tab: 'players', q: '', pos: 'ALL', owner: 'ALL', inj: false, sort: 'var', dir: -1, team: 'ASS', tTab: 'lineup', dTab: 'report', dTeam: 'ALL', dLab: 'ALL' };
+const MYKEY = 'ligue-myteam';
+const loadMy = () => { try { return localStorage.getItem(MYKEY) || ''; } catch (e) { return ''; } };
+const saveMy = v => { try { localStorage.setItem(MYKEY, v); } catch (e) { } };
+const st = { my: loadMy(), target: '', pSort: { k: 'ros', d: -1 }, rSort: { k: 'tot', d: -1 }, tA: 'ASS', tB: 'MTL', selA: new Set(), selB: new Set(), deals: null, pw: { weeks: 10, sd: 26, spots: 8, sims: 2000 }, tab: 'players', q: '', pos: 'ALL', owner: 'ALL', inj: false, sort: 'var', dir: -1, team: 'ASS', tTab: 'lineup', dTab: 'report', dTeam: 'ALL', dLab: 'ALL' };
 
 /* ---------- helpers ---------- */
 const LOGO = c => (typeof LOGOS !== 'undefined' && LOGOS[c]) || '';
@@ -932,11 +967,26 @@ function tradesView() {
   $('#main').innerHTML = '<div class="card"><h2>Trade analyzer</h2><p class="muted small">Tick the players each side gives up. The page rebuilds both best lineups and shows the change in ROS VAR (rest-of-season value above replacement). Missing slots are filled from free agents. Players with under ' + Math.round(S.minShare * 100) + '% of their team’s games played show N/A and are never used as fill-ins or suggestions.</p>' +
     '<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(280px,1fr))"><div><select id="ta" style="width:100%">' + opts(st.tA) + '</select><div class="tablewrap mt" style="max-height:340px;overflow:auto" id="pa">' + tradePane('A', st.tA) + '</div></div>' +
     '<div><select id="tb" style="width:100%">' + opts(st.tB) + '</select><div class="tablewrap mt" style="max-height:340px;overflow:auto" id="pb">' + tradePane('B', st.tB) + '</div></div></div></div>' +
-    '<div id="tres"></div><div class="card"><h2>Find trades that help both teams</h2><p class="small muted">Searches every 1-for-1 and 2-for-1 swap between ' + '<b id="dname"></b>' + ' and each other team (each side’s 16 most valuable players) and lists the ones that improve both lineups, best for the smaller winner first.</p><button class="btn" data-act="deals">Find trades</button><div id="deals" class="mt"></div></div>';
-  $('#dname').textContent = NAME[st.tA];
+    '<div id="tres"></div><div class="card"><h2>Find trades that help both teams</h2><p class="small muted">Pick your team and, if you like, one team you want to deal with. The search tries every 1-for-1 and 2-for-1 swap (each side’s 16 most valuable players) and keeps the ones that improve both best lineups. Each side’s ROS VAR gain is then adjusted for positional need: a deal that moves value toward a position where a team is weak scores up to 50% higher for that team, and one that pulls value out of a weak position scores lower.</p>' +
+    '<div class="row"><select id="fmy"></select><select id="ftg"></select><button class="btn" data-act="deals">Find trades</button></div><div id="needs" class="mt"></div><div id="deals" class="mt"></div></div>';
   $('#ta').addEventListener('change', e => { st.tA = e.target.value; st.selA = new Set(); st.selB = new Set(); st.deals = null; tradesView(); });
   $('#tb').addEventListener('change', e => { st.tB = e.target.value; st.selB = new Set(); st.selA = new Set(); tradesView(); });
-  tradeResult(); dealsOut();
+  if (!CODES.includes(st.my)) st.my = '';
+  finderSelects(); $('#fmy').addEventListener('change', e => { st.my = e.target.value; saveMy(st.my); if (st.target === st.my) st.target = ''; st.deals = null; finderSelects(); dealsOut(); });
+  $('#ftg').addEventListener('change', e => { st.target = e.target.value; st.deals = null; needsOut(); dealsOut(); });
+  tradeResult(); needsOut(); dealsOut();
+}
+function finderSelects() {
+  $('#fmy').innerHTML = '<option value="">Choose your team…</option>' + CODES.map(c => '<option value="' + esc(c) + '"' + (c === st.my ? ' selected' : '') + '>' + esc(NAME[c]) + '</option>').join('');
+  $('#ftg').innerHTML = '<option value="">Any team</option>' + CODES.filter(c => c !== st.my).map(c => '<option value="' + esc(c) + '"' + (c === st.target ? ' selected' : '') + '>Target: ' + esc(NAME[c]) + '</option>').join('');
+  needsOut();
+}
+function needsOut() {
+  const el = $('#needs'); if (!el) return;
+  if (!st.my) { el.innerHTML = ''; return; }
+  const N = memo.needs || (memo.needs = CORE.teamNeeds(R, avail())), lab = z => (z >= 0.75 ? ['Need', 'neg-v'] : z <= -0.75 ? ['Strong', 'pos-v'] : ['Average', 'muted']);
+  const box = c => { const n = N[c]; const worst = ['F', 'D', 'G'].reduce((b, p) => (n[p].needZ > n[b].needZ ? p : b), 'F'); return '<div class="stat"><span><b>' + ico(c, 18) + esc(NAME[c]) + '</b>: starters’ ROS VAR by position</span><table style="margin-top:6px"><tbody>' + ['F', 'D', 'G'].map(p => { const l = lab(n[p].needZ); return '<tr><td class="l">' + posPill(p) + '</td><td class="mono">' + f1(n[p].s) + '</td><td class="muted small">#' + n[p].rank + ' of 12</td><td class="l ' + l[1] + '"><b>' + l[0] + '</b>' + (p === worst && n[p].needZ > 0.25 ? ' <span class="small muted">biggest need</span>' : '') + '</td></tr>'; }).join('') + '</tbody></table></div>'; };
+  el.innerHTML = '<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(250px,1fr))">' + box(st.my) + (st.target ? box(st.target) : '') + '</div>';
 }
 function tradeResult() {
   const el = $('#tres'); if (!el) return;
@@ -947,8 +997,11 @@ function tradeResult() {
   el.innerHTML = '<div class="card"><h2>Result</h2><div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr))">' + box(st.tA, r.A) + box(st.tB, r.B) + '</div><p class="mt"><b>' + msg + '</b></p></div>';
 }
 function dealsOut() {
-  const el = $('#deals'); if (!el || !st.deals) return;
-  el.innerHTML = st.deals.length ? st.deals.map((d, i) => '<div class="tx"><div class="row" style="justify-content:space-between"><span><b>' + esc(NAME[d.other]) + '</b></span><span class="mono"><span class="pos-v">' + sgn(d.dA) + '</span> you · <span class="pos-v">' + sgn(d.dB) + '</span> them <span class="small muted">ROS VAR</span></span></div><div class="small">Give ' + d.giveA.map(esc).join(' + ') + ' for ' + d.giveB.map(esc).join(' + ') + '</div><button class="chip" data-act="loaddeal" data-v="' + i + '">Load in analyzer</button></div>').join('') : '<p class="muted">No swap improves both lineups.</p>';
+  const el = $('#deals'); if (!el) return;
+  if (!st.deals) { el.innerHTML = st.my ? '' : '<p class="muted">Choose your team to search.</p>'; return; }
+  const tag = (txt) => '<span class="pill" style="background:var(--accentSoft);color:var(--accent);font-size:11px;margin-right:6px">' + txt + '</span>';
+  const head = '<p class="small muted">' + st.deals.length + ' trade' + (st.deals.length === 1 ? '' : 's') + ' for <b>' + esc(NAME[st.my]) + '</b>' + (st.target ? ' with <b>' + esc(NAME[st.target]) + '</b>' : ' across the league') + ', best first.</p>';
+  el.innerHTML = head + (st.deals.length ? st.deals.map((d, i) => '<div class="tx"><div class="row" style="justify-content:space-between"><span><b>' + ico(d.other, 20) + esc(NAME[d.other]) + '</b></span><span class="mono"><span class="pos-v">' + sgn(d.dA) + '</span> you · <span class="pos-v">' + sgn(d.dB) + '</span> them <span class="small muted">ROS VAR</span></span></div><div class="small">Give ' + d.giveA.map(esc).join(' + ') + ' for ' + d.giveB.map(esc).join(' + ') + '</div><div style="margin:4px 0">' + d.fillA.map(p => tag('Fills your ' + p + ' need')).join('') + d.fillB.map(p => tag('Fills their ' + p + ' need')).join('') + '</div><button class="chip" data-act="loaddeal" data-v="' + i + '">Load in analyzer</button></div>').join('') : '<p class="muted">No swap' + (st.target ? ' with ' + esc(NAME[st.target]) : '') + ' improves both lineups.</p>');
 }
 
 /* ---------- Playoffs ---------- */
@@ -1030,8 +1083,8 @@ function init() {
       else if (act === 'preset') preset(v);
       else if (act === 'spreset') spreset(v);
       else if (act === 'u-ranks') doRanks(); else if (act === 'reset') doReset();
-      else if (act === 'deals') { $('#deals').innerHTML = '<p class="muted">Searching every 1-for-1 and 2-for-1 swap…</p>'; setTimeout(() => { st.deals = CORE.findDeals(R, st.tA, avail(), 12); dealsOut(); }, 30); }
-      else if (act === 'loaddeal') { const d = st.deals[+v]; st.tB = d.other; st.selA = new Set(d.giveA); st.selB = new Set(d.giveB); tradesView(); }
+      else if (act === 'deals') { if (!st.my) { $('#deals').innerHTML = '<div class="u-warn">Choose your team first, then press Find trades.</div>'; return; } $('#deals').innerHTML = '<p class="muted">Searching every 1-for-1 and 2-for-1 swap…</p>'; setTimeout(() => { st.deals = CORE.findDeals(R, st.my, avail(), 12, { target: st.target || null }); dealsOut(); }, 30); }
+      else if (act === 'loaddeal') { const d = st.deals[+v]; st.tA = st.my; st.tB = d.other; st.selA = new Set(d.giveA); st.selB = new Set(d.giveB); tradesView(); }
       else if (act === 'ttab') { st.tTab = v; teamsView(); }
       else if (act === 'dtab') { st.dTab = v; draftView(); }
       return;
