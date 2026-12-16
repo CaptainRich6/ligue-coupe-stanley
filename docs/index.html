@@ -84,6 +84,7 @@ th.th-under{background:#f9d3cf;color:#7f1d1d}th.th-poor{background:#d8473f;color
 .ico{border-radius:50%;vertical-align:middle;margin-right:8px;flex:0 0 auto;background:#fff;object-fit:cover}
 .thead{display:flex;align-items:center;gap:12px;margin-bottom:10px}.thead h2{margin:0}
 tr.sel{background:var(--accentSoft)}
+.mom{margin-left:5px;font-size:13px;cursor:help}
 </style></head>
 <body>
 <header><div class="top"><div><h1>Ligue de COUPE STANLEY</h1><div class="sub" id="asof">Fantasy hockey value above replacement · Dec 15 snapshot</div></div><button class="theme" id="theme" aria-label="Toggle light or dark">Light/Dark</button></div><nav id="tabs"></nav></header>
@@ -100,7 +101,7 @@ const CORE = (function () {
   const TEAMS_N = 12;
   const SCORING = { g: 2, a: 1, ppp: 0.5, shp: 0.5, sog: 0.1, hit: 0.1, blk: 0.5, w: 4, otl: 1, so: 3, sv: 0.2, ga: -2 };
   const DEF = { skElig: 0.33, gElig: 0.25, win: { F: 9, D: 9, G: 5 }, fdMethod: 'rank', gMethod: 'lower',
-                blend: 0.5, minShare: 0.25, season: 84, over: { F: null, D: null, G: null }, scoring: Object.assign({}, SCORING) };
+                blend: 0.5, minShare: 0.25, season: 84, mom: null, over: { F: null, D: null, G: null }, scoring: Object.assign({}, SCORING) };
   const daysBetween = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 86400000);
   const mean = a => a.length ? a.reduce((s, x) => s + x, 0) / a.length : 0;
   const sdev = a => { if (a.length < 2) return 0; const m = mean(a); return Math.sqrt(a.reduce((s, x) => s + (x - m) * (x - m), 0) / (a.length - 1)); };
@@ -326,6 +327,63 @@ const CORE = (function () {
     const diff = (b, a) => ({ in: a.starters.filter(p => !b.starters.some(x => x.n === p.n)), out: b.starters.filter(p => !a.starters.some(x => x.n === p.n)) });
     return { A: { before: bA.total, after: aA.total, d: aA.total - bA.total, ...diff(bA, aA) }, B: { before: bB.total, after: aB.total, d: aB.total - bB.total, ...diff(bB, aB) } };
   }
+
+  // ---- momentum tags: VAR rank 30 days ago versus now ----
+  const MOM_DEF = { top: 250, upSpots: 30, upPct: 25, upV: 8, moonSpots: 60, moonPct: 40, moonV: 14, dnSpots: 30, dnPct: 25, dnV: 0, ffSpots: 60, ffPct: 40, ffV: -4, ownPct: 10, minWin: 60, minStarts: 4, capMoon: 3, capUp: 6, capDn: 6, capFf: 3 };
+  const MOM_TAGS = { moon: { e: '🚀', t: 'To the moon' }, up: { e: '📈', t: 'On the up' }, down: { e: '📉', t: 'Falling' }, free: { e: '🔻', t: 'Freefall' } };
+  const SK_CATS = ['g', 'a', 'ppp', 'shp', 'sog', 'hit', 'blk'], GK_CATS = ['w', 'ga', 'sv', 'so', 'otl'];
+  function thenData(D) {   // each player's stat line as it stood before the last 30 days: season minus last-30
+    const tg30 = D.tg30 || {};
+    return Object.assign({}, D, { players: D.players.map(p => {
+      const q = Object.assign({}, p), l = p.l30;
+      if (l) {
+        q.gp = Math.max(0, p.gp - l.gp); q.pts = p.pts - l.pts;          // goalies can have negative points, so no clamp here
+        (p.pos === 'G' ? GK_CATS : SK_CATS).forEach(k => { if (q[k] != null && l[k] != null) q[k] = Math.max(0, q[k] - l[k]); });
+        if (q.gp === 0) q.pts = 0;
+      }
+      q.T = tg30[p.nhl] != null ? tg30[p.nhl] : p.T;
+      return q;
+    }) });
+  }
+  function momentum(R, D) {
+    const M = Object.assign({}, MOM_DEF, (R.S && R.S.mom) || {});
+    if (!D.tg30 || !D.players.some(p => p.l30)) return null;
+    const Rt = compute(thenData(D), R.S), info = {}, pool = [];
+    for (const p of R.players) {
+      if (!p.hasData) continue;
+      const q = Rt.byName[p.n], gp30 = p.l30 ? p.l30.gp : 0, ppg30 = gp30 > 0 ? p.l30.pts / gp30 : 0;
+      const tThen = D.tg30[p.nhl] != null ? D.tg30[p.nhl] : p.T, T30 = Math.max(1, (p.T || 0) - tThen);
+      const m = { n: p.n, rankNow: p.rank, rankThen: q && q.hasData ? q.rank : null, gp30, ppg30, T30, v30: gp30 > 0 ? (ppg30 - p.base) * gp30 : 0, delta: null, pct: 0, tag: null, why: '', ok: false };
+      if (m.rankThen != null) { m.delta = m.rankThen - m.rankNow; m.pct = Math.abs(m.delta) / Math.max(m.rankThen, m.rankNow); }
+      info[p.n] = m;
+      if (p.rank > M.top) { m.why = 'Outside the top ' + M.top + ' by VAR.'; continue; }
+      if (p.tag) { m.why = 'Injured (' + p.tag + '): no tag.'; continue; }
+      if (m.rankThen == null) { m.why = 'Too few games 30 days ago to be ranked.'; continue; }
+      if (q.share < R.S.minShare) { m.why = 'Under ' + Math.round(R.S.minShare * 100) + '% of his team’s games 30 days ago.'; continue; }
+      if (p.pos === 'G' ? gp30 < M.minStarts : gp30 < M.minWin / 100 * T30) { m.why = p.pos === 'G' ? 'Under ' + M.minStarts + ' starts in the last 30 days.' : 'Played under ' + M.minWin + '% of his team’s games in the last 30 days (' + gp30 + ' of ' + T30 + ').'; continue; }
+      m.ok = true; m.rise = ppg30 >= (1 + M.ownPct / 100) * p.ppg; m.fall = ppg30 <= (1 - M.ownPct / 100) * p.ppg;
+      pool.push(m);
+    }
+    const N = pool.length, cap = pc => Math.max(1, Math.round(N * pc / 100));
+    const strong = (a, b) => b.pct - a.pct || Math.abs(b.delta) - Math.abs(a.delta);
+    const qMoon = m => m.delta >= M.moonSpots && m.pct * 100 >= M.moonPct && m.v30 >= M.moonV && m.rise;
+    const qUp = m => m.delta >= M.upSpots && m.pct * 100 >= M.upPct && m.v30 >= M.upV && m.rise;
+    const qFree = m => -m.delta >= M.ffSpots && m.pct * 100 >= M.ffPct && m.v30 <= M.ffV && m.fall;
+    const qDown = m => -m.delta >= M.dnSpots && m.pct * 100 >= M.dnPct && m.v30 <= M.dnV && m.fall;
+    const assign = (test, tag, capPct) => { const L = pool.filter(m => !m.tag && test(m)).sort(strong); L.slice(0, cap(capPct)).forEach(m => { m.tag = tag; }); L.slice(cap(capPct)).forEach(m => { m.over = true; }); };
+    assign(qMoon, 'moon', M.capMoon); assign(qUp, 'up', M.capUp); assign(qFree, 'free', M.capFf); assign(qDown, 'down', M.capDn);
+    for (const m of pool) {
+      if (m.tag) { m.why = MOM_TAGS[m.tag].t + ': ' + (m.delta > 0 ? 'up ' : 'down ') + Math.abs(m.delta) + ' spots, ' + (m.v30 >= 0 ? '+' : '') + m.v30.toFixed(1) + ' VAR in 30 days.'; continue; }
+      const d = m.delta;
+      if (m.over) m.why = 'Qualified, but beyond the cap on how many players carry this tag.';
+      else if (d > 0) m.why = d < M.upSpots || m.pct * 100 < M.upPct ? 'Climbed ' + d + ' spots; a tag needs ' + M.upSpots + '+ and ' + M.upPct + '% of his rank.' : !m.rise ? 'Climbed ' + d + ' spots, but his last-30 scoring did not beat his season rate by ' + M.ownPct + '%.' : 'Climbed ' + d + ' spots, but earned under +' + M.upV + ' VAR in 30 days.';
+      else if (d < 0) m.why = -d < M.dnSpots || m.pct * 100 < M.dnPct ? 'Dropped ' + (-d) + ' spots; a tag needs ' + M.dnSpots + '+ and ' + M.dnPct + '% of his rank.' : !m.fall ? 'Dropped ' + (-d) + ' spots, but his last-30 scoring was not ' + M.ownPct + '% below his season rate.' : 'Dropped ' + (-d) + ' spots, but his last 30 days were not below replacement level.';
+      else m.why = 'No change in rank.';
+    }
+    const counts = { moon: 0, up: 0, down: 0, free: 0 }; pool.forEach(m => { if (m.tag) counts[m.tag]++; });
+    return { map: info, counts, eligible: N, M };
+  }
+
   // ---- positional needs ----
   function posStrength(starters) { const s = { F: 0, D: 0, G: 0 }; starters.forEach(p => { if (s[p.pos] != null) s[p.pos] += p[ 'rosVar' ] == null ? 0 : p.rosVar; }); return s; }
   function teamNeeds(R, pool) {
@@ -545,7 +603,7 @@ const CORE = (function () {
   }
   const parse = { parseStats, parseRanks, parseTx, parseNhlGames };
 
-  return { teamNeeds, TIER_KEYS, TIER_NAMES, TIER_SHARE, winsor, parse, lineupFill, evalTrade, findDeals, simulate, SCORING, KEEP_DAYS, VAR_MIN, compute, lineup, evalTx, draftAnalysis, labelOf, DEF, SLOTS, daysBetween };
+  return { MOM_DEF, MOM_TAGS, momentum, thenData, teamNeeds, TIER_KEYS, TIER_NAMES, TIER_SHARE, winsor, parse, lineupFill, evalTrade, findDeals, simulate, SCORING, KEEP_DAYS, VAR_MIN, compute, lineup, evalTx, draftAnalysis, labelOf, DEF, SLOTS, daysBetween };
 })();
 
 
@@ -581,11 +639,20 @@ function recompute() {
   PICKBY = {}; PICKS.forEach(p => { PICKBY[p.n] = p; });
   TXR = CORE.evalTx(R, DATA);
   memo = {};
+  mom();
 }
+function mom() {
+  if (memo.mom === undefined) {
+    memo.mom = CORE.momentum(R, DATA);
+    R.players.forEach(p => { const m = memo.mom && memo.mom.map[p.n]; p.momDelta = m && m.delta != null ? m.delta : null; p.momTag = m ? m.tag : null; });
+  }
+  return memo.mom;
+}
+function momBadge(p) { const m = p.momTag && mom() && mom().map[p.n]; return m ? '<span class="mom" title="' + esc(CORE.MOM_TAGS[m.tag].t + ': ' + m.why) + '">' + CORE.MOM_TAGS[m.tag].e + '</span>' : ''; }
 const MYKEY = 'ligue-myteam';
 const loadMy = () => { try { return localStorage.getItem(MYKEY) || ''; } catch (e) { return ''; } };
 const saveMy = v => { try { localStorage.setItem(MYKEY, v); } catch (e) { } };
-const st = { my: loadMy(), target: '', pSort: { k: 'ros', d: -1 }, rSort: { k: 'tot', d: -1 }, tA: 'ASS', tB: 'MTL', selA: new Set(), selB: new Set(), deals: null, pw: { weeks: 10, sd: 26, spots: 8, sims: 2000 }, tab: 'players', q: '', pos: 'ALL', owner: 'ALL', inj: false, sort: 'var', dir: -1, team: 'ASS', tTab: 'lineup', dTab: 'report', dTeam: 'ALL', dLab: 'ALL' };
+const st = { momF: 'ALL', upMom: 'ALL', my: loadMy(), target: '', pSort: { k: 'ros', d: -1 }, rSort: { k: 'tot', d: -1 }, tA: 'ASS', tB: 'MTL', selA: new Set(), selB: new Set(), deals: null, pw: { weeks: 10, sd: 26, spots: 8, sims: 2000 }, tab: 'players', q: '', pos: 'ALL', owner: 'ALL', inj: false, sort: 'var', dir: -1, team: 'ASS', tTab: 'lineup', dTab: 'report', dTeam: 'ALL', dLab: 'ALL' };
 
 /* ---------- helpers ---------- */
 const LOGO = c => (typeof LOGOS !== 'undefined' && LOGOS[c]) || '';
@@ -638,6 +705,16 @@ function rosBlock(p) {
     '<div class="line"><span>Rest-of-season VAR</span><b class="mono ' + vcls(p.rosVar) + '">' + sgn(p.rosVar) + '</b></div>' +
     (p.retDate ? '<p class="small"><b>Injury:</b> ' + esc(p.tag || 'tagged') + ', ' + (p.retDate > DATA.seasonEnd ? 'out for the rest of the season' : 'back about ' + fdate(p.retDate)) + ' (' + esc(p.retConf) + ' confidence). ' + esc(p.retNote || '') + '</p>' : '');
 }
+function momBlock(p) {
+  const M = mom(); let h = '<h3>30-day momentum</h3>';
+  if (!M) return h + '<p class="small muted">Available after the next daily refresh.</p>';
+  const m = M.map[p.n]; if (!m) return '';
+  const T = m.tag ? CORE.MOM_TAGS[m.tag] : null;
+  h += '<div class="line"><span>Tag</span><b>' + (T ? T.e + ' ' + T.t : 'None') + '</b></div>';
+  if (m.rankThen != null) h += '<div class="line"><span>VAR rank 30 days ago → now</span><b class="mono">#' + m.rankThen + ' → #' + m.rankNow + ' <span class="' + (m.delta > 0 ? 'pos-v' : m.delta < 0 ? 'neg-v' : 'muted') + '">(' + (m.delta > 0 ? '+' : '') + m.delta + ')</span></b></div>';
+  if (m.gp30 > 0) h += '<div class="line"><span>Last 30 days: games, points per game (season rate)</span><b class="mono">' + m.gp30 + ' of ' + m.T30 + ', ' + f2(m.ppg30) + ' (' + f2(p.ppg) + ')</b></div><div class="line"><span>VAR earned in the last 30 days</span><b class="mono ' + vcls(m.v30) + '">' + sgn(m.v30) + '</b></div>';
+  return h + '<p class="small muted">' + esc(m.why || '') + '</p>';
+}
 function openPlayer(n) {
   const p = R.byName[n]; if (!p) return;
   const dp = PICKBY[n];
@@ -650,7 +727,7 @@ function openPlayer(n) {
     '<h2>' + esc(n) + ' ' + posPill(p.pos) + '</h2>' +
     '<p class="muted">' + esc(p.nhl) + ' · ' + esc(NAME[p.own] || p.own) + (p.tag ? ' ' + injBadge(p) : '') + '</p>' +
     '<div class="grid">' + stat('VAR (rank ' + (p.rank || '–') + ')', sgn(p.var), vcls(p.var)) + stat('ppg', f2(p.ppg)) + stat('ROS VAR', rv(p), rvc(p)) + stat('ESPN ROS rank (Dec 11)', p.r11 || '–') + '</div>' +
-    mathBlock(p) + rosBlock(p) +
+    mathBlock(p) + rosBlock(p) + momBlock(p) +
     (dp ? '<h3>Draft</h3><div class="line"><span>Pick ' + dp.pick + ' (round ' + dp.rd + ') by ' + esc(NAME[dp.team]) + '</span><span>' + pill(dp.lab) + '</span></div>' + (dp.z != null ? '<p class="small muted">The next ' + dp.W + ' picks, with the best and worst clipped, averaged ' + sgn(dp.mean) + ' VAR; this pick sits ' + f1(Math.abs(dp.z)) + ' clipped standard deviations ' + (dp.z >= 0 ? 'above' : 'below') + '.</p>' : '') : '') +
     '</div>';
   m.style.display = 'flex';
@@ -662,14 +739,14 @@ function playersView() {
   $('#main').innerHTML = '<div class="card"><div class="row"><input type="search" id="q" placeholder="Search a player" value="' + esc(st.q) + '">' +
     '<select id="own"><option value="ALL">All owners</option><option value="ROSTERED">Rostered</option><option value="AVAIL">Available (FA and waivers)</option><option value="FA">Free agents</option>' + CODES.map(c => '<option value="' + esc(c) + '">' + esc(NAME[c]) + '</option>').join('') + '</select></div>' +
     '<div class="row mt" id="posrow">' + ['ALL', 'F', 'D', 'G'].map(x => '<button class="chip' + (st.pos === x ? ' on' : '') + '" data-act="pos" data-v="' + x + '">' + (x === 'ALL' ? 'All positions' : x) + '</button>').join('') +
-    '<button class="chip' + (st.inj ? ' on' : '') + '" data-act="inj">Injured only</button></div>' +
+    '<button class="chip' + (st.inj ? ' on' : '') + '" data-act="inj">Injured only</button><select id="momf"' + (mom() ? '' : ' disabled') + '>' + (mom() ? '<option value="ALL">Momentum: all</option><option value="RISER">🚀📈 Any riser</option><option value="FALLER">📉🔻 Any faller</option><option value="moon">🚀 To the moon</option><option value="up">📈 On the up</option><option value="down">📉 Falling</option><option value="free">🔻 Freefall</option>' : '<option>Momentum tags arrive after the next daily refresh</option>') + '</select></div>' +
     '<p class="small muted" id="pcount"></p></div><div class="tablewrap" style="max-height:72vh"><table><thead><tr id="phead"></tr></thead><tbody id="pbody"></tbody></table></div>';
-  $('#own').value = st.owner;
+  $('#own').value = st.owner; if ($('#momf')) { $('#momf').value = st.momF; $('#momf').addEventListener('change', e => { st.momF = e.target.value; playersTable(); }); }
   $('#q').addEventListener('input', e => { st.q = e.target.value; playersTable(); });
   $('#own').addEventListener('change', e => { st.owner = e.target.value; playersTable(); });
   playersTable();
 }
-const PCOLS = [['rank', '#', 0], ['name', 'Player', 1], ['pos', 'Pos', 0], ['nhl', 'NHL', 0], ['own', 'Owner', 0], ['gp', 'GP/GS', 0], ['ppg', 'PPG', 0], ['var', 'VAR', 0], ['rosVar', 'ROS VAR', 0], ['r11', 'ESPN ROS', 0]];
+const PCOLS = [['rank', '#', 0], ['name', 'Player', 1], ['pos', 'Pos', 0], ['nhl', 'NHL', 0], ['own', 'Owner', 0], ['gp', 'GP/GS', 0], ['ppg', 'PPG', 0], ['var', 'VAR', 0], ['rosVar', 'ROS VAR', 0], ['momDelta', '30-day move', 0], ['r11', 'ESPN ROS', 0]];
 function playersTable() {
   let L = R.players.filter(p => p.hasData);
   const q = st.q.trim().toLowerCase();
@@ -679,11 +756,12 @@ function playersTable() {
   else if (st.owner === 'AVAIL') L = L.filter(p => p.own === 'FA' || p.own === 'WA');
   else if (st.owner !== 'ALL') L = L.filter(p => p.own === st.owner);
   if (st.inj) L = L.filter(p => p.tag);
+  if (st.momF !== 'ALL') L = L.filter(p => (st.momF === 'RISER' ? p.momTag === 'moon' || p.momTag === 'up' : st.momF === 'FALLER' ? p.momTag === 'down' || p.momTag === 'free' : p.momTag === st.momF));
   const k = st.sort, d = st.dir;
   L.sort((a, b) => { let x = a[k], y = b[k]; if (k === 'name') { x = a.n; y = b.n; } if (x == null && y == null) return 0; if (x == null) return 1; if (y == null) return -1; return (typeof x === 'string' ? x.localeCompare(y) : x - y) * d; });
   $('#pcount').textContent = L.length + ' players · VAR uses your settings from the VAR Lab tab. Tap a row for the full breakdown.';
   $('#phead').innerHTML = PCOLS.map(c => '<th class="' + (c[2] ? 'l' : '') + '" data-act="sort" data-v="' + c[0] + '">' + c[1] + (st.sort === c[0] ? (st.dir < 0 ? ' ▼' : ' ▲') : '') + '</th>').join('');
-  $('#pbody').innerHTML = L.map(p => '<tr class="click" data-n="' + esc(p.n) + '"><td>' + (p.rank || '') + '</td><td class="l name">' + esc(p.n) + injBadge(p) + '</td><td>' + posPill(p.pos) + '</td><td>' + esc(p.nhl) + '</td><td>' + ownerLabel(p.own) + '</td><td class="mono">' + p.gp + '</td><td class="mono">' + f2(p.ppg) + '</td><td class="mono ' + vcls(p.var) + '">' + sgn(p.var) + '</td><td class="mono ' + rvc(p) + '">' + rv(p) + '</td><td class="mono">' + (p.r11 || '–') + '</td></tr>').join('');
+  $('#pbody').innerHTML = L.map(p => '<tr class="click" data-n="' + esc(p.n) + '"><td>' + (p.rank || '') + '</td><td class="l name">' + esc(p.n) + injBadge(p) + momBadge(p) + '</td><td>' + posPill(p.pos) + '</td><td>' + esc(p.nhl) + '</td><td>' + ownerLabel(p.own) + '</td><td class="mono">' + p.gp + '</td><td class="mono">' + f2(p.ppg) + '</td><td class="mono ' + vcls(p.var) + '">' + sgn(p.var) + '</td><td class="mono ' + rvc(p) + '">' + rv(p) + '</td><td class="mono ' + (p.momDelta == null ? 'muted' : p.momDelta > 0 ? 'pos-v' : p.momDelta < 0 ? 'neg-v' : 'muted') + '">' + (p.momDelta == null ? '–' : (p.momDelta > 0 ? '+' : '') + p.momDelta) + '</td><td class="mono">' + (p.r11 || '–') + '</td></tr>').join('');
 }
 
 /* ---------- VAR Lab ---------- */
@@ -699,9 +777,25 @@ const EXPL = [
   ['Trade analyzer', '<p>A trade is judged by what it does to each team’s best lineup (9 forwards, 5 defensemen, 2 goalies and a Util slot), not by adding up player values. Each lineup is rebuilt from the roster after the swap using rest-of-season VAR. If a trade leaves a team short at a position, the best available free agent fills the hole. The “find trades” button tests every 1-for-1 and 2-for-1 swap between your team and each other team, using each side’s 16 most valuable players, and lists the ones that improve both lineups.</p>'],
   ['Scoring lab', '<p>Every point total can be recomputed from the raw stat lines with your own scoring weights. Change a weight in the VAR Lab and all baselines, VAR values, ranks, draft labels and projections update. The table under the weights shows who moves the most compared with ESPN standard scoring.</p>'],
   ['Playoff odds', '<p>The simulation plays out the remaining weeks 2,000 times. Each team’s expected weekly score comes from its best lineup’s projected points for the rest of the season, scaled so the league’s current lineups match the points scored so far. Weekly scores vary randomly by the volatility you set, opponents are drawn at random because the schedule is not in the data, and the top teams by wins (then points) make the playoffs (eight by default). ESPN’s own odds use the real schedule, so the two can disagree.</p>'],
+  ['Momentum tags', '<p>Each player’s stat line from 30 days ago is rebuilt (season totals minus ESPN’s Last 30), ranked with the same VAR engine and settings, and compared with today’s rank. A tag needs all of these: a current rank inside the top 250, no injury tag, at least 60% of his team’s games played in the last 30 days (4 starts for goalies), at least 25% of his team’s games played as of 30 days ago, and last-30 scoring at least 10% better than his season rate for a riser, or 10% worse for a faller.</p><p>🚀 To the moon: up 60 or more spots, at least 40% of his rank, and +14 VAR or more earned in the 30 days. 📈 On the up: up 30 or more spots, 25% of his rank, +8 VAR. 📉 Falling: down 30 or more spots, 25% of his rank, and below replacement level over the 30 days. 🔻 Freefall: down 60 or more spots, 40% of his rank, and −4 VAR or worse. Percent of rank is the change divided by the larger of the old and new rank. Finally each tag is capped (3% of eligible players for 🚀 and 🔻, 6% for 📈 and 📉), and the biggest moves keep the tag. All the bars can be changed in the controls above.</p>'],
   ['Limits', '<p>Everything here is a snapshot of Dec 15 and is updated by hand. Injury return dates are estimates. Goalie ppg is noisy, and goalie VAR swings more than skater VAR. The season length is set to 84 games. The transaction log covers Sep 26 to Dec 14, so moves made between the draft and Sep 26 are not included, and a few players added or dropped had no stat line in the data (they count as zero VAR).</p>']
 ];
 const SCKEYS = [['g', 'Goal'], ['a', 'Assist'], ['ppp', 'Power-play point'], ['shp', 'Short-handed point'], ['sog', 'Shot on goal'], ['hit', 'Hit'], ['blk', 'Blocked shot'], ['w', 'Goalie win'], ['otl', 'Goalie OT loss'], ['so', 'Goalie shutout'], ['sv', 'Goalie save'], ['ga', 'Goal against']];
+const MOMKEYS = [['top', 'Only players ranked in the top (by VAR)'], ['upSpots', '📈 On the up: spots climbed, at least'], ['upPct', '📈 …and share of his rank (%)'], ['upV', '📈 …and VAR earned in 30 days, at least'], ['moonSpots', '🚀 To the moon: spots climbed, at least'], ['moonPct', '🚀 …and share of his rank (%)'], ['moonV', '🚀 …and VAR earned in 30 days, at least'],
+  ['dnSpots', '📉 Falling: spots dropped, at least'], ['dnPct', '📉 …and share of his rank (%)'], ['dnV', '📉 …and VAR earned in 30 days, at most'], ['ffSpots', '🔻 Freefall: spots dropped, at least'], ['ffPct', '🔻 …and share of his rank (%)'], ['ffV', '🔻 …and VAR earned in 30 days, at most'],
+  ['ownPct', 'His last-30 scoring must beat (or trail) his season rate by (%)'], ['minWin', 'Minimum share of team games played in the 30 days (%)'], ['minStarts', 'Minimum goalie starts in the 30 days'],
+  ['capMoon', '🚀 Max share of eligible players (%)'], ['capUp', '📈 Max share of eligible players (%)'], ['capDn', '📉 Max share of eligible players (%)'], ['capFf', '🔻 Max share of eligible players (%)']];
+function momCard() {
+  const el = $('#momcard'); if (!el) return;
+  const M = Object.assign({}, CORE.MOM_DEF, S.mom || {});
+  el.innerHTML = '<h2>Momentum tags</h2><p class="small muted">Tags compare each player’s VAR rank 30 days ago with today. Injured players are never tagged. Change a bar and every tab updates.</p><div id="momcounts" class="note small" style="margin-bottom:10px"></div><div class="ctl">' + MOMKEYS.map(k => '<div><label for="m-' + k[0] + '">' + k[1] + '</label><input type="number" id="m-' + k[0] + '" step="any" value="' + M[k[0]] + '"></div>').join('') + '</div><div class="row mt"><button class="btn ghost" data-act="momreset">Reset momentum bars</button></div>';
+  MOMKEYS.forEach(k => $('#m-' + k[0]).addEventListener('input', e => { const v = parseFloat(e.target.value); if (!isNaN(v)) { S.mom = Object.assign({}, S.mom || {}); S.mom[k[0]] = v; recompute(); momCounts(); labOut(); } }));
+  momCounts();
+}
+function momCounts() {
+  const el = $('#momcounts'); if (!el) return; const M = mom();
+  el.innerHTML = M ? 'Tags right now: ' + ['moon', 'up', 'down', 'free'].map(k => CORE.MOM_TAGS[k].e + ' ' + CORE.MOM_TAGS[k].t + ' <b>' + M.counts[k] + '</b>').join(' · ') + ' (of ' + M.eligible + ' eligible players, ' + Object.values(M.counts).reduce((x, y) => x + y, 0) + ' tagged in all)' : 'Last-30 data has not arrived yet. Momentum tags appear after the next daily refresh.';
+}
 function labView() {
   const cp = (id, label, v, extra) => '<div><label for="' + id + '">' + label + '</label><input type="number" id="' + id + '" value="' + v + '" ' + (extra || '') + '></div>';
   $('#main').innerHTML = '<div class="card"><h2>VAR Lab</h2><p class="muted">Change a setting and every tab re-ranks. Written explanations are below the controls.</p>' +
@@ -720,7 +814,7 @@ function labView() {
     cp('o-F', 'Override forward baseline (ppg, blank = auto)', S.over.F == null ? '' : S.over.F, 'step="0.01"') + cp('o-D', 'Override defenseman baseline', S.over.D == null ? '' : S.over.D, 'step="0.01"') + cp('o-G', 'Override goalie baseline', S.over.G == null ? '' : S.over.G, 'step="0.01"') +
     '</div></div>' +
     '<div class="card"><h2>Scoring lab</h2><p class="small muted">Set your own scoring and everything on every tab recomputes from the raw stats. ESPN standard is the default.</p><div class="row"><button class="btn ghost" data-act="spreset" data-v="std">ESPN standard</button><button class="btn ghost" data-act="spreset" data-v="hb">Hits and blocks matter</button><button class="btn ghost" data-act="spreset" data-v="off">Offense only</button><button class="btn ghost" data-act="spreset" data-v="gl">Goalie-light</button></div><div class="ctl mt">' +
-    SCKEYS.map(k => '<div><label for="w-' + k[0] + '">' + k[1] + '</label><input type="number" step="0.05" id="w-' + k[0] + '" value="' + S.scoring[k[0]] + '"></div>').join('') + '</div><div id="scout" class="mt"></div></div><div id="labout"></div>' +
+    SCKEYS.map(k => '<div><label for="w-' + k[0] + '">' + k[1] + '</label><input type="number" step="0.05" id="w-' + k[0] + '" value="' + S.scoring[k[0]] + '"></div>').join('') + '</div><div id="scout" class="mt"></div></div><div class="card" id="momcard"></div><div id="labout"></div>' +
     '<div class="card"><h2>How it works</h2>' + EXPL.map((e, i) => '<details' + (i === 0 ? ' open' : '') + '><summary>' + e[0] + '</summary>' + e[1] + '</details>').join('') + '</div>' +
     '<div class="card"><h2>Injury return estimates</h2><p class="small muted">Researched from public injury reports on Dec 14 and 15. Games out are calculated from these dates.</p><details><summary>Show all ' + R.players.filter(p => p.tag).length + ' tagged players</summary><div class="tablewrap mt"><table><thead><tr><th class="l">Player</th><th>Owner</th><th>Tag</th><th>Back</th><th>Confidence</th><th class="l">Note</th></tr></thead><tbody>' + R.players.filter(p => p.tag).sort((a, b) => (a.retDate || '') < (b.retDate || '') ? -1 : 1).map(p => '<tr class="click" data-n="' + esc(p.n) + '"><td class="l name">' + esc(p.n) + '</td><td>' + ownerLabel(p.own) + '</td><td>' + esc(p.tag) + '</td><td>' + (p.retDate > DATA.seasonEnd ? 'Season' : fdate(p.retDate)) + '</td><td>' + esc(p.retConf) + '</td><td class="l small">' + esc(p.retNote || '') + '</td></tr>').join('') + '</tbody></table></div></details></div>' +
     '<div class="card"><h2>Show the math</h2><input type="search" id="mp" list="plist" placeholder="Type a player name" value="Linus Ullmark"><datalist id="plist">' + R.players.filter(p => p.hasData).map(p => '<option value="' + esc(p.n) + '">').join('') + '</datalist><div id="mout"></div></div>';
@@ -737,7 +831,7 @@ function labView() {
   $('#c-bl').addEventListener('input', e => { S.blend = e.target.value / 100; recompute(); $('label[for=c-bl]').textContent = 'Rest-of-season blend: ' + e.target.value + '% season ppg, ' + (100 - e.target.value) + '% ESPN rank estimate'; labOut(); });
   SCKEYS.forEach(k => $('#w-' + k[0]).addEventListener('input', e => { const v = parseFloat(e.target.value); if (!isNaN(v)) { S.scoring[k[0]] = v; recompute(); labOut(); } }));
   $('#mp').addEventListener('input', mathOut);
-  labOut(); mathOut();
+  momCard(); labOut(); mathOut();
 }
 function mathOut() { const p = R.byName[$('#mp').value]; $('#mout').innerHTML = p && p.hasData ? mathBlock(p) + rosBlock(p) : '<p class="muted">Pick a player from the list.</p>'; }
 function scoutOut() {
@@ -816,7 +910,7 @@ function teamsView() {
 }
 function slotRow(label, p, key) {
   if (!p) return '<tr><td class="l">' + label + '</td><td class="l muted" colspan="5">Empty</td></tr>';
-  return '<tr class="click" data-n="' + esc(p.n) + '"><td class="l"><b>' + label + '</b></td><td class="l name">' + esc(p.n) + injBadge(p) + '</td><td class="mono">' + f2(p.ppg) + '</td><td class="mono ' + vcls(p.var) + '">' + sgn(p.var) + '</td><td class="mono ' + rvc(p) + '">' + rv(p) + '</td><td class="mono">' + p.gamesOut + '</td></tr>';
+  return '<tr class="click" data-n="' + esc(p.n) + '"><td class="l"><b>' + label + '</b></td><td class="l name">' + esc(p.n) + injBadge(p) + momBadge(p) + '</td><td class="mono">' + f2(p.ppg) + '</td><td class="mono ' + vcls(p.var) + '">' + sgn(p.var) + '</td><td class="mono ' + rvc(p) + '">' + rv(p) + '</td><td class="mono">' + p.gamesOut + '</td></tr>';
 }
 function teamDetail() {
   const c = st.team, ti = teamInfo(c), L = ti.ros, row = st.rows.find(r => r.c === c), s = stand()[c];
@@ -834,11 +928,12 @@ function teamDetail() {
   if (st.tTab === 'lineup') {
     html += '<div class="card"><h2>Best lineup (rest of season)</h2><div class="tablewrap"><table><thead><tr><th class="l">Slot</th><th class="l">Player</th><th>PPG</th><th>VAR</th><th>ROS VAR</th><th>Games out</th></tr></thead><tbody>' +
       L.F.map((p, i) => slotRow('F' + (i + 1), p)).join('') + L.D.map((p, i) => slotRow('D' + (i + 1), p)).join('') + L.G.map((p, i) => slotRow('G' + (i + 1), p)).join('') + slotRow('Util', L.util) + '</tbody></table></div>' +
-      '<h3>Bench and injured</h3><div class="tablewrap"><table><tbody>' + L.bench.map(p => '<tr class="click" data-n="' + esc(p.n) + '"><td class="l name">' + esc(p.n) + injBadge(p) + '</td><td>' + posPill(p.pos) + '</td><td class="mono ' + vcls(p.var) + '">' + sgn(p.var) + '</td><td class="mono ' + rvc(p) + '">' + rv(p) + '</td></tr>').join('') + '</tbody></table></div></div>';
+      '<h3>Bench and injured</h3><div class="tablewrap"><table><tbody>' + L.bench.map(p => '<tr class="click" data-n="' + esc(p.n) + '"><td class="l name">' + esc(p.n) + injBadge(p) + momBadge(p) + '</td><td>' + posPill(p.pos) + '</td><td class="mono ' + vcls(p.var) + '">' + sgn(p.var) + '</td><td class="mono ' + rvc(p) + '">' + rv(p) + '</td></tr>').join('') + '</tbody></table></div></div>';
   } else if (st.tTab === 'upgrades') {
-    const byPos = pos => av.filter(p => p.pos === pos).sort((a, b) => b.rosVar - a.rosVar).slice(0, 5);
+    const avm = av.filter(p => st.upMom === 'ALL' || (st.upMom === 'RISER' ? p.momTag === 'moon' || p.momTag === 'up' : p.momTag === 'down' || p.momTag === 'free'));
+    const byPos = pos => avm.filter(p => p.pos === pos).sort((a, b) => b.rosVar - a.rosVar).slice(0, 5);
     const wk = pos => L[pos].slice().sort((a, b) => ROSV(a) - ROSV(b))[0];
-    html += '<div class="card"><h2>Best available players vs your weakest starters (ROS VAR)</h2><p class="small muted">Only players who have played at least ' + Math.round(S.minShare * 100) + '% of their team’s games are listed.</p>' + ['F', 'D', 'G'].map(pos => { const w = wk(pos); return '<h3>' + posPill(pos) + ' weakest starter: ' + (w ? esc(w.n) + ' (' + rv(w) + ')' : 'none') + '</h3><div class="tablewrap"><table><tbody>' + byPos(pos).map(p => '<tr class="click" data-n="' + esc(p.n) + '"><td class="l name">' + esc(p.n) + injBadge(p) + '</td><td>' + ownerLabel(p.own) + '</td><td class="mono">' + f2(p.ppg) + '</td><td class="mono ' + rvc(p) + '">' + rv(p) + '</td><td class="mono ' + (w && p.rosVar > ROSV(w) ? 'pos-v' : 'muted') + '">' + (w ? (p.rosVar > ROSV(w) ? '+' + f1(p.rosVar - ROSV(w)) + ' vs starter' : 'no gain') : '') + '</td></tr>').join('') + '</tbody></table></div>'; }).join('') + '</div>';
+    html += '<div class="card"><h2>Best available players vs your weakest starters (ROS VAR)</h2><p class="small muted">Only players who have played at least ' + Math.round(S.minShare * 100) + '% of their team’s games are listed.</p>' + (mom() ? '<div class="row" style="margin-bottom:6px">' + [['ALL', 'All'], ['RISER', '🚀📈 Risers'], ['FALLER', '📉🔻 Fallers']].map(x => '<button class="chip' + (st.upMom === x[0] ? ' on' : '') + '" data-act="upmom" data-v="' + x[0] + '">' + x[1] + '</button>').join('') + '</div>' : '') + ['F', 'D', 'G'].map(pos => { const w = wk(pos); return '<h3>' + posPill(pos) + ' weakest starter: ' + (w ? esc(w.n) + ' (' + rv(w) + ')' : 'none') + '</h3><div class="tablewrap"><table><tbody>' + byPos(pos).map(p => '<tr class="click" data-n="' + esc(p.n) + '"><td class="l name">' + esc(p.n) + injBadge(p) + momBadge(p) + '</td><td>' + ownerLabel(p.own) + '</td><td class="mono">' + f2(p.ppg) + '</td><td class="mono ' + rvc(p) + '">' + rv(p) + '</td><td class="mono ' + (w && p.rosVar > ROSV(w) ? 'pos-v' : 'muted') + '">' + (w ? (p.rosVar > ROSV(w) ? '+' + f1(p.rosVar - ROSV(w)) + ' vs starter' : 'no gain') : '') + '</td></tr>').join('') + '</tbody></table></div>'; }).join('') + '</div>';
   } else {
     const all = mine.concat(trades).sort((a, b) => a.t < b.t ? 1 : -1);
     const kept = mine.filter(r => r.kept), regrets = mine.filter(r => r.regret), plugs = mine.filter(r => r.add && r.plug);
@@ -959,7 +1054,7 @@ function dlog() {
 function tradePane(side, code) {
   const sel = side === 'A' ? st.selA : st.selB;
   const L = teamPlayers(code).filter(p => p.hasData).sort((a, b) => ROSV(b) - ROSV(a));
-  return '<div class="small muted" style="display:flex;justify-content:space-between;padding:6px 10px;border-bottom:1px solid var(--line)"><span>Tick the players this team gives up</span><b>ROS VAR</b></div>' + L.map(p => '<label class="plrow"><input type="checkbox" data-side="' + side + '" data-n="' + esc(p.n) + '"' + (sel.has(p.n) ? ' checked' : '') + '><span class="flex1"><b>' + esc(p.n) + '</b> ' + posPill(p.pos) + injBadge(p) + '</span><span class="mono ' + rvc(p) + '">' + rv(p) + '</span></label>').join('');
+  return '<div class="small muted" style="display:flex;justify-content:space-between;padding:6px 10px;border-bottom:1px solid var(--line)"><span>Tick the players this team gives up</span><b>ROS VAR</b></div>' + L.map(p => '<label class="plrow"><input type="checkbox" data-side="' + side + '" data-n="' + esc(p.n) + '"' + (sel.has(p.n) ? ' checked' : '') + '><span class="flex1"><b>' + esc(p.n) + '</b> ' + posPill(p.pos) + injBadge(p) + momBadge(p) + '</span><span class="mono ' + rvc(p) + '">' + rv(p) + '</span></label>').join('');
 }
 function tradesView() {
   if (st.tA === st.tB) st.tB = CODES.find(c => c !== st.tA);
@@ -1078,6 +1173,8 @@ function init() {
       else if (act === 'pos') { st.pos = v; $$('#posrow .chip').forEach(c => c.classList.toggle('on', c.dataset.v === v)); playersTable(); }
       else if (act === 'inj') { st.inj = !st.inj; a.classList.toggle('on', st.inj); playersTable(); }
       else if (act === 'sort') { if (st.sort === v) st.dir *= -1; else { st.sort = v; st.dir = (v === 'name' || v === 'nhl' || v === 'own' || v === 'pos' || v === 'rank' || v === 'r11') ? 1 : -1; } playersTable(); }
+      else if (act === 'momreset') { S.mom = null; recompute(); momCard(); labOut(); }
+      else if (act === 'upmom') { st.upMom = v; teamDetail(); }
       else if (act === 'psort') { setSort(st.pSort, v, v === 'name' ? 1 : -1); powerTable(); }
       else if (act === 'rsort') { setSort(st.rSort, v, (v === 'name' || v === 'worst') ? 1 : -1); reportTable(); }
       else if (act === 'preset') preset(v);
