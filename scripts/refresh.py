@@ -24,6 +24,8 @@ NHL_FIX = {"NJD": "NJ", "TBL": "TB", "SJS": "SJ", "LAK": "LA"}
 ALIASES = {"arseniy gritsyuk": "arseny gritsyuk"}
 INJ_TAG = {"DAY_TO_DAY": "DTD", "OUT": "O", "INJURY_RESERVE": "IR", "SUSPENSION": "O"}
 INJ_DEFAULT_DAYS = {"IR": 14, "O": 7, "DTD": 2}
+LAST30_SPLIT = 3          # ESPN statSplitTypeId for "Last 30"
+SEASON_START = dt.date(2026, 10, 7)
 SK = ["gp", "g", "a", "ppp", "shp", "sog", "hit", "blk"]
 GK = ["gp", "w", "ga", "sv", "so", "otl"]
 PRIVATE = {"members", "owners", "primaryOwner", "displayName", "firstName", "lastName", "logo", "notificationSettings", "email", "id_member"}
@@ -110,6 +112,20 @@ def season_stats(pl):
     return {}, None
 
 
+def split_stats(pl, split):
+    """(raw stats dict, applied total) for another split of the season: 1 = last 7 days, 2 = last 15, 3 = last 30."""
+    for st in (pl.get("player") or {}).get("stats", []) or []:
+        if st.get("seasonId") == SEASON and st.get("statSourceId") == 0 and st.get("statSplitTypeId") == split:
+            return {str(k): v for k, v in (st.get("stats") or {}).items()}, st.get("appliedTotal")
+    return {}, None
+
+
+def calc_points(v, pos):
+    if pos == "G":
+        return 4 * v.get("w", 0) + v.get("otl", 0) + 3 * v.get("so", 0) + 0.2 * v.get("sv", 0) - 2 * v.get("ga", 0)
+    return 2 * v.get("g", 0) + v.get("a", 0) + .5 * v.get("ppp", 0) + .5 * v.get("shp", 0) + .1 * v.get("sog", 0) + .1 * v.get("hit", 0) + .5 * v.get("blk", 0)
+
+
 def pearson(xs, ys):
     n = len(xs)
     if n < 3:
@@ -151,8 +167,8 @@ def vote(pairs):
 
 
 # ---------------------------------------------------------------- NHL / injuries / rankings
-def fetch_nhl_games():
-    j = http_get(NHL_URL)
+def fetch_nhl_games(date=None):
+    j = http_get(NHL_URL if not date else f"https://api-web.nhle.com/v1/standings/{date}")
     out = {}
     for t in j.get("standings", []):
         ab = (t.get("teamAbbrev") or {}).get("default") or ""
@@ -204,7 +220,7 @@ def read_rankings():
 
 
 # ---------------------------------------------------------------- build
-def build(cookies=None, league=None, espn_players=None, nhl_games=None, injuries=None):
+def build(cookies=None, league=None, espn_players=None, nhl_games=None, injuries=None, nhl_games30=None):
     prev = json.loads(DATA_PATH.read_text(encoding="utf-8"))
     now = dt.datetime.now(TZ)
     league = league if league is not None else fetch_league(cookies)
@@ -241,7 +257,7 @@ def build(cookies=None, league=None, espn_players=None, nhl_games=None, injuries
         if not nm:
             continue
         stats, applied = season_stats(e)
-        entries.append({"e": e, "pl": pl, "name": nm, "k": norm(nm), "stats": stats, "applied": applied})
+        entries.append({"e": e, "pl": pl, "name": nm, "k": norm(nm), "stats": stats, "applied": applied, "l30": split_stats(e, LAST30_SPLIT)})
     log(f"ESPN returned {len(entries)} players")
 
     pos_map = vote([(x["pl"].get("defaultPositionId"), a_pos.get(x["k"])) for x in entries])
@@ -266,6 +282,12 @@ def build(cookies=None, league=None, espn_players=None, nhl_games=None, injuries
     if "gp" not in sk_map or "gp" not in gk_map:
         raise SystemExit("Could not identify the games-played stat in ESPN's data. Run the workflow manually with debug on and send the log to Claude.")
 
+    seen_splits = defaultdict(int)
+    for x in entries[:200]:
+        for st in (x["pl"].get("stats") or []):
+            if st.get("seasonId") == SEASON and st.get("statSourceId") == 0:
+                seen_splits[st.get("statSplitTypeId")] += 1
+    log("stat splits ESPN returned (split id: players among the first 200):", dict(seen_splits))
     ranks, rank_label = read_rankings()
     if not ranks:
         ranks = {norm(p["n"]): p["r11"] for p in prev["players"] if p.get("r11")}
@@ -274,7 +296,7 @@ def build(cookies=None, league=None, espn_players=None, nhl_games=None, injuries
     if len(tg) < 30:
         raise SystemExit(f"NHL standings returned only {len(tg)} teams.")
 
-    players, own_now, mism = [], {}, 0
+    players, own_now, mism, n_l30, bad_l30 = [], {}, 0, 0, 0
     for x in entries:
         pl, e = x["pl"], x["e"]
         pos = pos_map.get(pl.get("defaultPositionId"), "F")
@@ -291,16 +313,22 @@ def build(cookies=None, league=None, espn_players=None, nhl_games=None, injuries
         for c in cats[1:]:
             if gp > 0:
                 rec[c] = int(vals[c])
-        if pos == "G":
-            calc = 4 * vals.get("w", 0) + vals.get("otl", 0) + 3 * vals.get("so", 0) + 0.2 * vals.get("sv", 0) - 2 * vals.get("ga", 0)
-        else:
-            calc = 2 * vals.get("g", 0) + vals.get("a", 0) + .5 * vals.get("ppp", 0) + .5 * vals.get("shp", 0) + .1 * vals.get("sog", 0) + .1 * vals.get("hit", 0) + .5 * vals.get("blk", 0)
+        calc = calc_points(vals, pos)
         applied = x["applied"]
         if gp > 0 and applied is not None and abs(calc - applied) > 0.1:
             mism += 1
             if mism <= 5:
                 log(f"  points check: {name} recomputed {calc:.1f} vs ESPN {applied}")
         rec["pts"] = round(float(applied) if (gp > 0 and applied is not None) else (calc if gp > 0 else 0.0), 1)
+        s30, a30 = x["l30"]
+        if s30 and gp > 0:
+            v30 = {c: float(s30.get(gmap[c], 0) or 0) if c in gmap else 0.0 for c in cats}
+            gp30 = int(v30["gp"])
+            if 0 < gp30 <= gp:
+                rec["l30"] = dict({"gp": gp30}, **{c: int(v30[c]) for c in cats[1:]}, pts=round(float(a30) if a30 is not None else calc_points(v30, pos), 1))
+                n_l30 += 1
+            elif gp30 > gp:
+                bad_l30 += 1
         rec["T"] = tg.get(nhl, 0)
         rec["r11"] = ranks.get(x["k"])
         rec["r30"] = None
@@ -309,9 +337,25 @@ def build(cookies=None, league=None, espn_players=None, nhl_games=None, injuries
     if sum(1 for p in players if p["gp"] > 0) < 300:
         raise SystemExit("Fewer than 300 players with games played: ESPN's response did not look right, so the data file was left unchanged.")
     log(f"{len(players)} players kept; {mism} point totals differ from ESPN's by more than 0.1")
+    log(f"last-30 split found for {n_l30} players" + (f" ({bad_l30} ignored because the 30-day games exceeded the season total)" if bad_l30 else ""))
+    if n_l30 < 100:
+        log("warning: ESPN did not return a usable Last-30 split, so momentum tags will not appear. Run with debug on and send the log to Claude.")
     unmatched_t = sorted({p["n"] for p in players if p["gp"] > 0 and not p["T"]})
     if unmatched_t:
         log("warning: no NHL team games for:", unmatched_t[:10])
+
+    # NHL games played 30 days ago (for the rank as it stood then)
+    d30 = (now - dt.timedelta(days=30)).strftime("%Y-%m-%d")
+    tg30 = nhl_games30
+    if tg30 is None:
+        try:
+            tg30 = {k: v for k, v in fetch_nhl_games(d30).items() if v}
+        except SystemExit as ex:
+            log("warning: could not read NHL standings for", d30, "-", ex); tg30 = {}
+    if len(tg30) < 30:
+        elapsed = max(1, (now.date() - SEASON_START).days)
+        tg30 = {k: max(0, v - round(v * 30 / elapsed)) for k, v in tg.items()}
+        log("games played 30 days ago estimated from the season pace (NHL standings for that date were unavailable)")
 
     # standings, schedule, settings
     stand, ok_stand = {}, True
@@ -395,7 +439,7 @@ def build(cookies=None, league=None, espn_players=None, nhl_games=None, injuries
     out = dict(prev)
     out.update({"date": today, "generated": now.strftime("%Y-%m-%d %H:%M"), "stamp": now.strftime("%Y%m%d%H%M"),
                 "players": players, "tx": prev.get("tx", []) + new_tx, "trades": prev.get("trades", []) + new_tr,
-                "inj": inj, "tg": tg, "stand": stand, "schedule": schedule, "playoffSpots": spots, "regWeeks": reg_weeks,
+                "inj": inj, "tg": tg, "tg30": tg30, "window": {"days": 30, "since": d30}, "stand": stand, "schedule": schedule, "playoffSpots": spots, "regWeeks": reg_weeks,
                 "rankDate": rank_label})
     if reg_weeks:
         log(f"league settings: {reg_weeks} regular-season weeks, {spots} playoff spots, {len(schedule or [])} weeks of schedule left")
